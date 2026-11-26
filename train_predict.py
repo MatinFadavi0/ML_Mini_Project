@@ -21,7 +21,7 @@ SEED = 42
 DEFAULT_INFLATION = 2.74
 # Extra per-type multiplier on top of DEFAULT_INFLATION (prices of different
 # property types did not rise equally between 1403 and 1405).
-INFLATION_BY_TYPE = {"apartment-sell": 1.0, "house-villa-sell": 1.0, "plot-old": 1.0}
+INFLATION_BY_TYPE = {"apartment-sell": 1.1188, "house-villa-sell": 0.9489, "plot-old": 0.9045}
 
 EPOCHS = 14
 BATCH = 1024
