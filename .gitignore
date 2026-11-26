@@ -1,0 +1,8 @@
+# training data (745 MB) - downloaded by train_predict.py
+data/
+# local environment and caches
+.venv/
+__pycache__/
+# old trial submissions and upload archives
+archive/
+*.zip
