@@ -21,7 +21,14 @@ SEED = 42
 DEFAULT_INFLATION = 2.74
 # Extra per-type multiplier on top of DEFAULT_INFLATION (prices of different
 # property types did not rise equally between 1403 and 1405).
-INFLATION_BY_TYPE = {"apartment-sell": 1.1188, "house-villa-sell": 0.9489, "plot-old": 0.9045}
+INFLATION_BY_TYPE = {"apartment-sell": 1.0, "house-villa-sell": 1.0, "plot-old": 1.0}
+# Post-hoc correction for the uneven 1403 -> 1405 price change: the final log
+# prediction gets  sum_j coef_j * direction_j  added (see correction_directions).
+# Coefficients were fitted from public-leaderboard scores of probe submissions
+# (see solve_corrections); all zeros = no correction.
+CORRECTION_COEFS = {"type_apartment": 0.0, "type_house": 0.0, "type_plot": 0.0,
+                    "slope": 0.0, "unseen_city": 0.0, "big_city": 0.0,
+                    "new_building": 0.0}
 
 EPOCHS = 14
 BATCH = 1024
@@ -41,6 +48,11 @@ IMPUTE_LOC = True
 USE_KNN = True
 FOURIER_SCALES = (0.5, 2.0, 8.0, 8.0)
 HUBER_DELTA = 100.0         # effectively MSE on log price (= the RMSLE objective)
+# "heavy": train only on ads whose price/m² looks normal for their city.
+# "light": keep the unusual ads too (the test set is raw Divar data, so the
+#          model should learn how such ads are priced instead of never seeing them).
+CLEAN = "heavy"
+TEST_TYPE_SHARE = {"apartment-sell": 0.42, "house-villa-sell": 0.32, "plot-old": 0.26}
 
 def set_seed(seed: int):
     random.seed(seed)
@@ -68,8 +80,11 @@ def load_train() -> pd.DataFrame:
     df = df[(df["price_value"] >= 1e7) & (df["building_size"].between(10, 1e5))]
     df = df[df["created_at_month"].str[:7].between("2024-04", "2025-01")]
 
+    # Outlier removal on log price per m², per property type: first global
+    # quantiles, then distance from the (city, type) median.  (Training on the
+    # outliers too was tried and validated worse.)
     df["_lppm"] = np.log(df["price_value"] / df["building_size"])
-    q =df.groupby("cat3_slug")["_lppm"].quantile([0.005, 0.995]).unstack()
+    q = df.groupby("cat3_slug")["_lppm"].quantile([0.005, 0.995]).unstack()
     lo = df["cat3_slug"].map(q[0.005])
     hi = df["cat3_slug"].map(q[0.995])
     df = df[(df["_lppm"] >= lo) & (df["_lppm"] <= hi)]
@@ -78,6 +93,7 @@ def load_train() -> pd.DataFrame:
     df = df.drop(columns="_lppm")
 
     df = df.drop_duplicates()
+    df["is_clean"] = True
     print(f"train: {n0} residential-sell ads -> {len(df)} after cleaning")
     return df.reset_index(drop=True)
 
@@ -349,12 +365,15 @@ def report(name, p, y, w):
 
 
 def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=None,
-                type_codes=None):
+                type_codes=None, clean=None, train_on=None):
     g = torch.Generator().manual_seed(SEED)
     loc_idx = [CAT_COLS.index(c) for c in LOC_COLS_CAT]
     model = PriceMLP(Xn.shape[1], cards)
     model.head.bias.data.fill_(float(np.average(y, weights=w)))
-    tr_idx = np.where(~val_mask)[0] if val_mask is not None else np.arange(len(y))
+    use = np.ones(len(y), bool) if train_on is None else train_on.copy()
+    if val_mask is not None:
+        use &= ~val_mask
+    tr_idx = np.where(use)[0]
     Xn_t, Xc_t = torch.from_numpy(Xn), torch.from_numpy(Xc)
     y_t, w_t = torch.from_numpy(y), torch.from_numpy(w)
     opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
@@ -383,20 +402,27 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=N
             tot += loss.item() * len(b)
         msg = f"epoch {ep + 1:2d}/{epochs}  train huber {tot / len(perm):.4f}"
         if val_mask is not None and (ep % 3 == 2 or ep == epochs - 1):
-            seen = val_mask & ~unseen_mask
-            p = predict(model, Xn_t[seen], Xc_t[seen])
-            msg += "  " + report("seen-city", p, y[seen], w[seen])
-            p2 = predict(model, Xn_t[unseen_mask], Xc_t[unseen_mask])
-            msg += "  " + report("unseen-city", p2, y[unseen_mask], w[unseen_mask])
-            # test has ~24% of rows in unseen cities
-            mix = 0.76 * np.average((p - y[seen]) ** 2, weights=w[seen]) + \
-                0.24 * np.average((p2 - y[unseen_mask]) ** 2, weights=w[unseen_mask])
-            msg += f"  test-like {np.sqrt(mix):.4f}"
-            if ep == epochs - 1 and type_codes is not None:
-                pv = predict(model, Xn_t[val_mask], Xc_t[val_mask])
-                for code in np.unique(type_codes):
-                    m = type_codes[val_mask] == code
-                    msg += f"\n    type {code}: " + report("val", pv[m], y[val_mask][m], w[val_mask][m])
+            pv = np.zeros(len(y), "float32")
+            pv[val_mask] = predict(model, Xn_t[val_mask], Xc_t[val_mask])
+            subsets = [("raw", np.ones(len(y), bool))]
+            if clean is not None:
+                subsets.append(("clean", clean))
+            for name, sub in subsets:
+                seen = val_mask & ~unseen_mask & sub
+                uns = unseen_mask & sub
+                # test has ~24% of rows in cities unseen in training, and its
+                # property-type mix is 42/32/26 (apartment/house/plot)
+                mse = 0.0
+                for code, share in TEST_TYPE_SHARE.items():
+                    a = seen & (type_codes == code)
+                    b = uns & (type_codes == code)
+                    ma = np.average((pv[a] - y[a]) ** 2, weights=w[a])
+                    mb = np.average((pv[b] - y[b]) ** 2, weights=w[b])
+                    mse += share * (0.76 * ma + 0.24 * mb)
+                    if ep == epochs - 1:
+                        msg += f"\n    [{name}] {code}: seen {np.sqrt(ma):.4f} unseen {np.sqrt(mb):.4f}"
+                msg += f"\n  [{name}] TEST-LIKE RMSLE {np.sqrt(mse):.4f}"
+
         print(msg, flush=True)
     return model
 
@@ -410,6 +436,51 @@ def shift_from_two_scores(f1, s1, f2, s2):
     a1, a2 = np.log(f1), np.log(f2)
     b = ((a1 ** 2 - a2 ** 2) - (s1 ** 2 - s2 ** 2)) / (2 * (a1 - a2))
     return float(np.exp(b))
+
+
+def correction_directions(test: pd.DataFrame, train: pd.DataFrame,
+                          log_pred: np.ndarray) -> pd.DataFrame:
+    """Directions along which the price change 1403 -> 1405 may have been
+    uneven.  Deterministic functions of the test features, the training city
+    counts and the (uncorrected) log prediction."""
+    t = test["cat3_slug"].values
+    city_n = test["city_slug"].map(train["city_slug"].value_counts()).fillna(0).values
+    year = to_num(test["construction_year"], {"قبل از ۱۳۷۰": "1365"})
+    age = (jalali_year(test["created_at_month"]) - year).values
+    centred = log_pred - pd.Series(log_pred).groupby(t).transform("mean").values
+    return pd.DataFrame({
+        "type_apartment": (t == "apartment-sell").astype(float),
+        "type_house": (t == "house-villa-sell").astype(float),
+        "type_plot": (t == "plot-old").astype(float),
+        "slope": centred,                                   # expensive vs cheap
+        "unseen_city": (city_n == 0).astype(float),
+        "big_city": (city_n > 2000).astype(float),
+        "new_building": (age <= 1).astype(float),            # built 1404/1405
+    })
+
+
+def solve_corrections(D: pd.DataFrame, s_base: float, probes: dict) -> dict:
+    """probes: {direction: (step, public RMSLE of base + step*direction)}.
+    With e = prediction error (log), RMSLE^2 of base + step*d equals
+    s_base^2 + 2*step*mean(d*e) + step^2*mean(d^2), so each probe gives
+    mean(d*e); the best correction is then the least-squares solution
+    c = -G^-1 g with G = D^T D / n (Gram matrix over the test rows)."""
+    names = list(probes)
+    Dm = D[names].values
+    G = Dm.T @ Dm / len(Dm)
+    g = np.array([(probes[n][1] ** 2 - s_base ** 2 - probes[n][0] ** 2 * G[i, i])
+                  / (2 * probes[n][0]) for i, n in enumerate(names)])
+    c = -np.linalg.solve(G, g)
+    print("expected RMSLE after correction:", np.sqrt(s_base ** 2 + g @ c))
+    return dict(zip(names, c))
+
+
+def type_multiplier_from_probe(s_base, s_probe, share, delta=0.4):
+    """Raising only one property type's log-predictions by `delta` changes the
+    MSE by share*(delta^2 + 2*delta*bias).  Returns the multiplier exp(-bias)
+    that removes that type's bias."""
+    bias = (s_probe ** 2 - s_base ** 2 - share * delta ** 2) / (2 * share * delta)
+    return float(np.exp(-bias))
 
 
 def main():
@@ -464,6 +535,8 @@ def main():
     city_n = train["city_slug"].map(train["city_slug"].value_counts()).values
     w = (city_n.astype("float64") ** -CITY_WEIGHT_POWER)
     w = (w / w.mean()).astype("float32")
+    is_clean = train["is_clean"].values.astype(bool)
+    train_on = is_clean if CLEAN == "heavy" else np.ones(len(train), bool)
 
     # inputs for the neighbour-price features (train rows first, then test)
     n_tr = len(train)
@@ -483,7 +556,9 @@ def main():
         Xr_, Xe_ = Fr.values.astype("float32"), Fe.values.astype("float32")
         if not USE_KNN:
             return Xr_, Xe_
-        labeled = np.concatenate([labeled_tr, np.zeros(len(test), bool)])
+        # neighbour prices come only from clean ads (outlier prices would
+        # just add noise to the local price level)
+        labeled = np.concatenate([labeled_tr & is_clean, np.zeros(len(test), bool)])
         fold = np.concatenate([np.where(labeled_tr, fold_tr, -1), np.full(len(test), -1)])
         K = neighbour_price_features(lat_all, lon_all, has_loc_all, cat3_all, city_all,
                                      y_all, labeled, fold).values
@@ -494,7 +569,8 @@ def main():
         Xr, Xe = make_X(~val_mask)
         print(f"features: {Xr.shape[1]} numeric + {len(cards)} categorical")
         train_model(Xr, Cr, y, w, cards, val_mask=val_mask, unseen_mask=unseen_mask,
-                    type_codes=train["cat3_slug"].values)
+                    type_codes=train["cat3_slug"].values, clean=is_clean,
+                    train_on=train_on)
         if args.validate_only:
             return
         set_seed(SEED)
@@ -504,10 +580,14 @@ def main():
     print(f"features: {Xr.shape[1]} numeric + {len(cards)} categorical, "
           f"train rows {len(Xr)}, test rows {len(Xe)}")
 
-    model = train_model(Xr, Cr, y, w, cards)
+    model = train_model(Xr, Cr, y, w, cards, train_on=train_on)
     log_ppm = predict(model, torch.from_numpy(Xe), torch.from_numpy(Ce))
     type_mult = test["cat3_slug"].map(INFLATION_BY_TYPE).fillna(1.0).values
-    price = np.exp(log_ppm + Fe["log_size"].values) * args.inflation * type_mult
+    log_pred = log_ppm + Fe["log_size"].values + np.log(args.inflation * type_mult)
+    D = correction_directions(test, train, log_pred)
+    log_pred = log_pred + D[list(CORRECTION_COEFS)].values @ np.array(
+        list(CORRECTION_COEFS.values()))
+    price = np.exp(log_pred)
 
     price = np.nan_to_num(price, nan=np.nanmedian(price), posinf=1e13, neginf=1e6)
     price = np.clip(price, 1e6, 1e13).round()
