@@ -45,6 +45,13 @@ CITY_WEIGHT_POWER = 0.3     # test is ~balanced across cities -> down-weight big
 CITY_DROPOUT = 0.5
 LOC_COLS_CAT = ("city_slug", "neighborhood_slug")
 IMPUTE_LOC = True
+# City dropout mainly on ads from small cities (the cities missing from the
+# training data are small towns, so "unknown city" should mean "small town").
+SMART_DROPOUT = False
+DROP_SMALL, DROP_BIG, SMALL_CITY = 0.7, 0.15, 300
+CITY_COUNT_FEAT = False     # log(#training ads in the city) as an input (0 if unseen)
+EMA_DECAY = 0.0             # >0: predict with an exponential moving average of the weights
+VAL_HELD_MAX = 3000         # validation holds out cities with fewer ads than this
 USE_KNN = True
 FOURIER_SCALES = (0.5, 2.0, 8.0, 8.0)
 HUBER_DELTA = 100.0         # effectively MSE on log price (= the RMSLE objective)
@@ -365,7 +372,8 @@ def report(name, p, y, w):
 
 
 def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=None,
-                type_codes=None, clean=None, train_on=None):
+                type_codes=None, clean=None, train_on=None, drop_prob=None,
+                count_col=None, groups=None):
     g = torch.Generator().manual_seed(SEED)
     loc_idx = [CAT_COLS.index(c) for c in LOC_COLS_CAT]
     model = PriceMLP(Xn.shape[1], cards)
@@ -381,6 +389,11 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=N
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=LR, total_steps=steps,
                                                 pct_start=0.15)
     loss_fn = nn.HuberLoss(reduction="none", delta=HUBER_DELTA)
+    ema = None
+    if EMA_DECAY > 0:
+        ema = torch.optim.swa_utils.AveragedModel(
+            model, multi_avg_fn=torch.optim.swa_utils.get_ema_multi_avg_fn(EMA_DECAY))
+    dp_t = None if drop_prob is None else torch.from_numpy(drop_prob.astype("float32"))
     tr_idx_t = torch.from_numpy(tr_idx)
     for ep in range(epochs):
         model.train()
@@ -388,22 +401,33 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=N
         tot = 0.0
         for i in range(0, len(perm), BATCH):
             b = perm[i:i + BATCH]
-            xc = Xc_t[b]
+            xc, xn = Xc_t[b], Xn_t[b]
             if CITY_DROPOUT > 0:
-                drop = torch.rand(len(b), generator=g) < CITY_DROPOUT
+                p_drop = CITY_DROPOUT if dp_t is None else dp_t[b]
+                drop = torch.rand(len(b), generator=g) < p_drop
                 xc = xc.clone()
                 for j in loc_idx:   # 1 = the "rare / unseen" bucket
                     xc[:, j] = torch.where(drop & (xc[:, j] > 0), 1, xc[:, j])
-            loss = (loss_fn(model(Xn_t[b], xc), y_t[b]) * w_t[b]).sum() / w_t[b].sum()
+                if count_col is not None:
+                    xn = xn.clone()
+                    xn[:, count_col] = torch.where(drop, 0.0, xn[:, count_col])
+            loss = (loss_fn(model(xn, xc), y_t[b]) * w_t[b]).sum() / w_t[b].sum()
             opt.zero_grad()
             loss.backward()
             opt.step()
             sched.step()
+            if ema is not None:
+                ema.update_parameters(model)
             tot += loss.item() * len(b)
         msg = f"epoch {ep + 1:2d}/{epochs}  train huber {tot / len(perm):.4f}"
         if val_mask is not None and (ep % 3 == 2 or ep == epochs - 1):
             pv = np.zeros(len(y), "float32")
-            pv[val_mask] = predict(model, Xn_t[val_mask], Xc_t[val_mask])
+            pv[val_mask] = predict(ema.module if ema is not None else model,
+                                   Xn_t[val_mask], Xc_t[val_mask])
+            if groups is not None:
+                msg += "\n  bias(pred-true): " + "  ".join(
+                    f"{gname} {np.mean(pv[gm & val_mask & clean] - y[gm & val_mask & clean]):+.3f}"
+                    for gname, gm in groups.items())
             subsets = [("raw", np.ones(len(y), bool))]
             if clean is not None:
                 subsets.append(("clean", clean))
@@ -424,7 +448,7 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=N
                 msg += f"\n  [{name}] TEST-LIKE RMSLE {np.sqrt(mse):.4f}"
 
         print(msg, flush=True)
-    return model
+    return ema.module if ema is not None else model
 
 
 # Leaderboard helper
@@ -456,6 +480,24 @@ def correction_directions(test: pd.DataFrame, train: pd.DataFrame,
         "unseen_city": (city_n == 0).astype(float),
         "big_city": (city_n > 2000).astype(float),
         "new_building": (age <= 1).astype(float),            # built 1404/1405
+    })
+
+
+def correction_directions2(test: pd.DataFrame, lat: np.ndarray, lon: np.ndarray,
+                           has_loc: np.ndarray, log_size: np.ndarray) -> pd.DataFrame:
+    """Second set of directions: regional and size effects.  lat/lon are in
+    degrees (after city-centroid imputation); rows without any location get 0."""
+    t = test["cat3_slug"].values
+    d_tehran = np.hypot((lat - 35.70) * 111, (lon - 51.40) * 90)   # km
+    tehran_metro = has_loc & (d_tehran < 60)
+    caspian = has_loc & (lat > 36.3) & (lon > 48.6) & (lon < 56.0)
+    lon_c = np.where(has_loc, (lon - 51.5) / 4, 0.0)
+    size_c = log_size - pd.Series(log_size).groupby(t).transform("mean").values
+    return pd.DataFrame({
+        "tehran_metro": tehran_metro.astype(float),
+        "caspian_north": caspian.astype(float),
+        "east_west": lon_c - lon_c[has_loc].mean() * has_loc,
+        "size": size_c,
     })
 
 
@@ -515,7 +557,7 @@ def main():
         # Hold out whole (non-huge) cities to mimic test cities absent from
         # training, plus 10% random rows of the remaining cities.
         vc = train["city_slug"].value_counts()
-        cand = np.array(sorted(vc.index[vc < 3000]))
+        cand = np.array(sorted(vc.index[vc < VAL_HELD_MAX]))
         held = set(rng.choice(cand, size=len(cand) // 4, replace=False))
         unseen_mask = train["city_slug"].isin(held).values
         val_mask = unseen_mask | (rng.random(len(train)) < 0.10)
@@ -554,6 +596,12 @@ def main():
 
     def make_X(labeled_tr):
         Xr_, Xe_ = Fr.values.astype("float32"), Fe.values.astype("float32")
+        if CITY_COUNT_FEAT:
+            # cities that only occur in held-out rows count as unseen
+            known = pd.Series(city_all[:n_tr][labeled_tr]).value_counts()
+            cc = np.log1p(pd.Series(city_all).map(known).fillna(0).values) / 5
+            Xr_ = np.hstack([Xr_, cc[:n_tr, None]]).astype("float32")
+            Xe_ = np.hstack([Xe_, cc[n_tr:, None]]).astype("float32")
         if not USE_KNN:
             return Xr_, Xe_
         # neighbour prices come only from clean ads (outlier prices would
@@ -562,15 +610,30 @@ def main():
         fold = np.concatenate([np.where(labeled_tr, fold_tr, -1), np.full(len(test), -1)])
         K = neighbour_price_features(lat_all, lon_all, has_loc_all, cat3_all, city_all,
                                      y_all, labeled, fold).values
+        # keep the city-count column last (city dropout zeroes it)
+        if CITY_COUNT_FEAT:
+            return (np.hstack([Xr_[:, :-1], K[:n_tr], Xr_[:, -1:]]).astype("float32"),
+                    np.hstack([Xe_[:, :-1], K[n_tr:], Xe_[:, -1:]]).astype("float32"))
         return (np.hstack([Xr_, K[:n_tr]]).astype("float32"),
                 np.hstack([Xe_, K[n_tr:]]).astype("float32"))
+
+    count_col = -1 if CITY_COUNT_FEAT else None
+    if SMART_DROPOUT:
+        drop_prob = np.where(city_n < SMALL_CITY, DROP_SMALL, DROP_BIG)
+    else:
+        drop_prob = None
 
     if args.validate:
         Xr, Xe = make_X(~val_mask)
         print(f"features: {Xr.shape[1]} numeric + {len(cards)} categorical")
+        groups = {"unseen": unseen_mask, "big": (~unseen_mask) & (city_n > 2000),
+                  "mid": (~unseen_mask) & (city_n <= 2000)}
+        for t in ("apartment-sell", "house-villa-sell", "plot-old"):
+            groups[t[:5]] = train["cat3_slug"].values == t
         train_model(Xr, Cr, y, w, cards, val_mask=val_mask, unseen_mask=unseen_mask,
                     type_codes=train["cat3_slug"].values, clean=is_clean,
-                    train_on=train_on)
+                    train_on=train_on, drop_prob=drop_prob, count_col=count_col,
+                    groups=groups)
         if args.validate_only:
             return
         set_seed(SEED)
@@ -580,7 +643,8 @@ def main():
     print(f"features: {Xr.shape[1]} numeric + {len(cards)} categorical, "
           f"train rows {len(Xr)}, test rows {len(Xe)}")
 
-    model = train_model(Xr, Cr, y, w, cards, train_on=train_on)
+    model = train_model(Xr, Cr, y, w, cards, train_on=train_on, drop_prob=drop_prob,
+                        count_col=count_col)
     log_ppm = predict(model, torch.from_numpy(Xe), torch.from_numpy(Ce))
     type_mult = test["cat3_slug"].map(INFLATION_BY_TYPE).fillna(1.0).values
     log_pred = log_ppm + Fe["log_size"].values + np.log(args.inflation * type_mult)
