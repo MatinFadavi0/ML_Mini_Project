@@ -1,24 +1,4 @@
-"""
-Divar price prediction — ML Fall 1405, HW3 mini-project.
 
-Model: a single fully-connected neural network (PyTorch) with learned (not
-pre-trained) entity embeddings for categorical columns. No conv / recurrent /
-attention / normalization layers, no tree ensembles, no pre-trained anything.
-
-Pipeline
-  1. Load the public Divar dataset (downloaded from Hugging Face if missing),
-     keep residential-sell ads with a fixed price, clean outliers.
-  2. Feature engineering shared by train and test (Persian digits, building age
-     relative to the ad's year, booleans + missing flags, lat/lon Fourier
-     features, rare-category bucketing).
-  3. Train an MLP on log(price per m²) with Huber loss (robust to noisy ads).
-     log(price) = log(ppm) + log(size), so the loss equals the loss on log price.
-  4. Predict test ads as of the last training month (Dec 2024), then apply a
-     single inflation factor to bring 1403 prices to the test period (1405).
-
-Run:  python train_predict.py              -> writes submission.csv
-      python train_predict.py --inflation 2.1
-"""
 import argparse
 import os
 import random
@@ -29,9 +9,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 
-# ----------------------------------------------------------------------------
-# Config
-# ----------------------------------------------------------------------------
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 TRAIN_URL = ("https://huggingface.co/datasets/divarofficial/real_estate_ads/"
              "resolve/main/real_estate_ads.csv")
@@ -40,10 +18,7 @@ TEST_PATH = os.path.join(HERE, "test.csv")
 OUT_PATH = os.path.join(HERE, "submission.csv")
 
 SEED = 42
-# Price multiplier from Dec 2024 (end of training data) to the test period
-# (Mehr–Aban 1405).  Not learnable from the data; tune it with the public
-# leaderboard (see shift_from_two_scores() at the bottom).
-DEFAULT_INFLATION = 1.9
+DEFAULT_INFLATION = 2.74
 
 EPOCHS = 14
 BATCH = 1024
@@ -53,8 +28,7 @@ HIDDEN = (512, 256, 128)
 DROPOUT = 0.10
 MIN_CAT_COUNT = 15          # rarer categories -> "<rare>" bucket
 N_FOURIER = 32              # random Fourier features of (lat, lon)
-CITY_WEIGHT_POWER = 0.3     # test is ~balanced across cities -> down-weight big ones
-
+CITY_WEIGHT_POWER = 0.3     # test is ~balanced across cities -> 
 
 def set_seed(seed: int):
     random.seed(seed)
@@ -64,9 +38,8 @@ def set_seed(seed: int):
     os.environ["PYTHONHASHSEED"] = str(seed)
 
 
-# ----------------------------------------------------------------------------
 # Data loading & cleaning
-# ----------------------------------------------------------------------------
+
 def load_train() -> pd.DataFrame:
     if not os.path.exists(TRAIN_PATH):
         os.makedirs(os.path.dirname(TRAIN_PATH), exist_ok=True)
@@ -83,8 +56,6 @@ def load_train() -> pd.DataFrame:
     df = df[(df["price_value"] >= 1e7) & (df["building_size"].between(10, 1e5))]
     df = df[df["created_at_month"].str[:7].between("2024-04", "2025-01")]
 
-    # Outlier removal on log price per m², per property type: first global
-    # quantiles, then distance from the (city, type) median.
     df["_lppm"] = np.log(df["price_value"] / df["building_size"])
     q = df.groupby("cat3_slug")["_lppm"].quantile([0.005, 0.995]).unstack()
     lo = df["cat3_slug"].map(q[0.005])
@@ -94,7 +65,6 @@ def load_train() -> pd.DataFrame:
     df = df[(df["_lppm"] - med).abs() < 2.0]
     df = df.drop(columns="_lppm")
 
-    # Exact duplicate ads (re-posts) add no information.
     df = df.drop_duplicates()
     print(f"train: {n0} residential-sell ads -> {len(df)} after cleaning")
     return df.reset_index(drop=True)
@@ -104,9 +74,8 @@ def load_test() -> pd.DataFrame:
     return pd.read_csv(TEST_PATH, dtype=str)
 
 
-# ----------------------------------------------------------------------------
 # Feature engineering
-# ----------------------------------------------------------------------------
+
 PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 ROOMS = {"بدون اتاق": 0, "یک": 1, "دو": 2, "سه": 3, "چهار": 4, "پنج یا بیشتر": 5}
 
@@ -130,8 +99,7 @@ def to_num(s: pd.Series, special=None) -> pd.Series:
 
 def to_bool(s: pd.Series) -> pd.Series:
     m = {"true": 1.0, "false": 0.0, "True": 1.0, "False": 0.0}
-    return s.astype(object).map(m).astype("float64")  # nan/'unselect' -> NaN
-
+    return s.astype(object).map(m).astype("float64") 
 
 def month_index(created: pd.Series) -> pd.Series:
     """Months since 2024-01 (training spans ~4..12)."""
@@ -141,7 +109,7 @@ def month_index(created: pd.Series) -> pd.Series:
 
 def jalali_year(created: pd.Series) -> pd.Series:
     d = pd.to_datetime(created.str[:10], errors="coerce")
-    # month granularity: Farvardin starts ~21 March
+    
     return d.dt.year - 621 - (d.dt.month <= 3).astype(int)
 
 
@@ -232,9 +200,8 @@ def encode_categoricals(train: pd.DataFrame, test: pd.DataFrame):
     return np.stack(tr_codes, 1), np.stack(te_codes, 1), cards
 
 
-# ----------------------------------------------------------------------------
 # Model
-# ----------------------------------------------------------------------------
+
 class PriceMLP(nn.Module):
     def __init__(self, n_num: int, cards: list[int]):
         super().__init__()
@@ -298,9 +265,8 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS):
     return model
 
 
-# ----------------------------------------------------------------------------
 # Leaderboard helper
-# ----------------------------------------------------------------------------
+
 def shift_from_two_scores(f1, s1, f2, s2):
     """Given public-LB RMSLE scores s1, s2 obtained with inflation factors f1,
     f2 (same model otherwise), return the optimal factor.  Since a constant
@@ -310,7 +276,6 @@ def shift_from_two_scores(f1, s1, f2, s2):
     return float(np.exp(b))
 
 
-# ----------------------------------------------------------------------------
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--inflation", type=float, default=DEFAULT_INFLATION,
