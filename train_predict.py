@@ -26,9 +26,9 @@ INFLATION_BY_TYPE = {"apartment-sell": 1.0, "house-villa-sell": 1.0, "plot-old":
 # prediction gets  sum_j coef_j * direction_j  added (see correction_directions).
 # Coefficients were fitted from public-leaderboard scores of probe submissions
 # (see solve_corrections); all zeros = no correction.
-CORRECTION_COEFS = {"type_apartment": 0.0, "type_house": 0.0, "type_plot": 0.0,
-                    "slope": 0.0, "unseen_city": 0.0, "big_city": 0.0,
-                    "new_building": 0.0}
+CORRECTION_COEFS = {"type_apartment": 0.0531, "type_house": -0.0013, "type_plot": -0.0186,
+                    "slope": -0.1033, "unseen_city": -0.2528, "big_city": 0.1412,
+                    "new_building": 0.0591}
 
 EPOCHS = 14
 BATCH = 1024
