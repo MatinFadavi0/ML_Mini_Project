@@ -116,20 +116,21 @@ CAT_COLS = ["cat3_slug", "city_slug", "neighborhood_slug", "user_type",
             "has_cooling_system", "has_restroom", "location_radius",
             "rooms_count"]
 BOOL_COLS = ["has_balcony", "has_elevator", "has_warehouse", "has_parking",
-             "is_rebuilt", "has_pool", "has_jacuzzi", "has_sauna",
-             "has_barbecue", "has_security_guard"]
+             "is_rebuilt"]
+# In test these only appear as True (never False), so use "is True" flags only.
+POSITIVE_ONLY_COLS = ["has_pool", "has_jacuzzi", "has_sauna"]
 
 
 def to_num(s: pd.Series, special=None) -> pd.Series:
     s = s.astype("string").str.translate(PERSIAN_DIGITS).str.strip()
     if special:
         s = s.replace(special)
-    return pd.to_numeric(s, errors="coerce")
+    return pd.to_numeric(s, errors="coerce").astype("float64")
 
 
 def to_bool(s: pd.Series) -> pd.Series:
     m = {"true": 1.0, "false": 0.0, "True": 1.0, "False": 0.0}
-    return s.map(m)  # anything else (nan, 'unselect') -> NaN
+    return s.astype(object).map(m).astype("float64")  # nan/'unselect' -> NaN
 
 
 def month_index(created: pd.Series) -> pd.Series:
@@ -175,9 +176,11 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     f["size_per_room"] = (np.log(size / rooms.clip(lower=1))).fillna(0) - 4
 
     for c in BOOL_COLS:
-        b = to_bool(df[c].astype("string"))
+        b = to_bool(df[c])
         f[c] = b.fillna(0)
         f[c + "_missing"] = b.isna().astype(float)
+    for c in POSITIVE_ONLY_COLS:
+        f[c] = (to_bool(df[c]) == 1).astype(float)
 
     lat = to_num(df["location_latitude"])
     lon = to_num(df["location_longitude"])
@@ -187,7 +190,9 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     f["lon"] = ((lon - 51.5) / 4).where(ok, 0)
 
     f["month"] = (month_index(df["created_at_month"]) - 8) / 4
-    return f.astype("float32")
+    f = f.astype("float32")
+    assert np.isfinite(f.values).all(), f.columns[~np.isfinite(f.values).all(0)].tolist()
+    return f
 
 
 def add_fourier(f: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
