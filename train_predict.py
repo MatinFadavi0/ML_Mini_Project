@@ -19,6 +19,9 @@ OUT_PATH = os.path.join(HERE, "submission.csv")
 
 SEED = 42
 DEFAULT_INFLATION = 2.74
+# Extra per-type multiplier on top of DEFAULT_INFLATION (prices of different
+# property types did not rise equally between 1403 and 1405).
+INFLATION_BY_TYPE = {"apartment-sell": 1.0, "house-villa-sell": 1.0, "plot-old": 1.0}
 
 EPOCHS = 14
 BATCH = 1024
@@ -28,7 +31,16 @@ HIDDEN = (512, 256, 128)
 DROPOUT = 0.10
 MIN_CAT_COUNT = 15          # rarer categories -> "<rare>" bucket
 N_FOURIER = 32              # random Fourier features of (lat, lon)
-CITY_WEIGHT_POWER = 0.3     # test is ~balanced across cities -> 
+CITY_WEIGHT_POWER = 0.3     # test is ~balanced across cities -> down-weight big ones
+# ~24% of test ads are in cities absent from the training data. During
+# training, hide city/neighbourhood for this fraction of rows so the network
+# also learns to price an ad from its location alone.
+CITY_DROPOUT = 0.5
+LOC_COLS_CAT = ("city_slug", "neighborhood_slug")
+IMPUTE_LOC = True
+USE_KNN = True
+FOURIER_SCALES = (0.5, 2.0, 8.0, 8.0)
+HUBER_DELTA = 100.0         # effectively MSE on log price (= the RMSLE objective)
 
 def set_seed(seed: int):
     random.seed(seed)
@@ -57,7 +69,7 @@ def load_train() -> pd.DataFrame:
     df = df[df["created_at_month"].str[:7].between("2024-04", "2025-01")]
 
     df["_lppm"] = np.log(df["price_value"] / df["building_size"])
-    q = df.groupby("cat3_slug")["_lppm"].quantile([0.005, 0.995]).unstack()
+    q =df.groupby("cat3_slug")["_lppm"].quantile([0.005, 0.995]).unstack()
     lo = df["cat3_slug"].map(q[0.005])
     hi = df["cat3_slug"].map(q[0.995])
     df = df[(df["_lppm"] >= lo) & (df["_lppm"] <= hi)]
@@ -163,11 +175,111 @@ def build_features(df: pd.DataFrame) -> pd.DataFrame:
     return f
 
 
+def impute_location(f: pd.DataFrame, city: pd.Series) -> pd.DataFrame:
+    """Ads without coordinates get the median coordinates of other ads in the
+    same city (pooled over train+test features; prices are not used)."""
+    f = f.copy()
+    city = city.reset_index(drop=True)
+    has = f["loc_missing"].values == 0
+    cent = f.loc[has, ["lat", "lon"]].groupby(city[has].values).median()
+    fill = (~has) & city.isin(cent.index).values
+    f["loc_imputed"] = fill.astype("float32")
+    f.loc[fill, "lat"] = city[fill].map(cent["lat"]).values
+    f.loc[fill, "lon"] = city[fill].map(cent["lon"]).values
+    f.loc[fill, "loc_missing"] = 0.0
+    return f
+
+
+KNN_KS = (10, 50, 200)
+N_FOLDS = 5
+
+
+def neighbour_price_features(lat, lon, has_loc, cat3, city, y, labeled, fold):
+    """Local price-level features: mean log(price/m²) of the k nearest
+    *training* ads (same property type, and any type).
+
+    All arrays cover train+test rows.  `labeled` marks rows whose price may be
+    used; `fold` (0..N_FOLDS-1, or -1 for unlabeled rows) makes the features
+    of a training row come only from the *other* folds, so a row never sees
+    its own price.  Rows without coordinates fall back to the same statistics
+    at (city, type) level, then type level.
+    """
+    from scipy.spatial import cKDTree
+    n = len(lat)
+    la, lo = np.radians(lat), np.radians(lon)
+    xyz = np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], 1)
+    kmax = max(KNN_KS)
+    groups = [("t", t) for t in np.unique(cat3)] + [("a", None)]
+    cols = {}
+    for kind, _ in groups[:1] + groups[-1:]:
+        for k in KNN_KS:
+            cols[f"knn{kind}_{k}"] = np.full(n, np.nan)
+        cols[f"knn{kind}_std"] = np.full(n, np.nan)
+        cols[f"knn{kind}_dist"] = np.full(n, np.nan)
+    for kind, t in groups:
+        in_grp = np.ones(n, bool) if t is None else (cat3 == t)
+        for f in list(range(N_FOLDS)) + [-1]:
+            src = labeled & has_loc & in_grp & (fold != f)
+            qry = in_grp & has_loc & (fold == f)
+            if not qry.any() or src.sum() < kmax:
+                continue
+            tree = cKDTree(xyz[src])
+            d, idx = tree.query(xyz[qry], k=kmax, workers=-1)
+            ys = y[src][idx]
+            q = np.where(qry)[0]
+            csum = np.cumsum(ys, 1)
+            for k in KNN_KS:
+                cols[f"knn{kind}_{k}"][q] = csum[:, k - 1] / k
+            cols[f"knn{kind}_std"][q] = ys[:, :50].std(1)
+            cols[f"knn{kind}_dist"][q] = np.log(d[:, 9] * 6371 + 0.05)   # km to 10th
+    out = pd.DataFrame(cols)
+
+    # fallback for rows without coordinates: (city, type) mean, then type mean
+    no = ~has_loc
+    lab = pd.DataFrame({"city": city, "t": cat3, "y": y, "fold": fold})
+    for f in list(range(N_FOLDS)) + [-1]:
+        rows = no & (fold == f)
+        if not rows.any():
+            continue
+        src = lab[labeled & (fold != f)]
+        ct = src.groupby(["city", "t"])["y"].agg(["mean", "std", "size"])
+        tt = src.groupby("t")["y"].mean()
+        key = pd.MultiIndex.from_arrays([city[rows], cat3[rows]])
+        m = ct.reindex(key)
+        good = (m["size"] >= 5).values
+        typ = pd.Series(cat3[rows]).map(tt).values
+        val = np.where(good, m["mean"].values, typ)
+        for c in out.columns:
+            if c.endswith("_dist"):
+                out.loc[rows, c] = np.log(50.0)
+            elif c.endswith("_std"):
+                out.loc[rows, c] = np.where(good, m["std"].fillna(1.0).values, 1.0)
+            else:
+                out.loc[rows, c] = val
+    # anything still missing (e.g. too few neighbours) -> type mean
+    tt = pd.Series(y[labeled]).groupby(cat3[labeled]).mean()
+    for c in out.columns:
+        miss = out[c].isna().values
+        if not miss.any():
+            continue
+        if c.endswith("_dist"):
+            out.loc[miss, c] = np.log(50.0)
+        elif c.endswith("_std"):
+            out.loc[miss, c] = 1.0
+        else:
+            out.loc[miss, c] = pd.Series(cat3[miss]).map(tt).values
+    # centre the price-level columns so they are on a ~unit scale
+    for c in out.columns:
+        if not (c.endswith("_dist") or c.endswith("_std")):
+            out[c] = out[c] - 17.0
+    return out.astype("float32")
+
+
 def add_fourier(f: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
     # Multi-scale random Fourier features of raw (lat, lon) in degrees so the
     # MLP can represent fine-grained location effects (cities ~0.1-1°).
     B = rng.normal(size=(2, N_FOURIER)) * np.repeat(
-        [0.5, 2.0, 8.0, 30.0], N_FOURIER // 4)[None, :]
+        FOURIER_SCALES, N_FOURIER // len(FOURIER_SCALES))[None, :]
     xy = np.stack([f["lat"] * 3 + 35, f["lon"] * 4 + 51.5], axis=1)
     proj = xy @ B
     keep = (1 - f["loc_missing"].values)[:, None]
@@ -230,8 +342,16 @@ def predict(model, Xn, Xc, bs=8192):
     return torch.cat(out).numpy()
 
 
-def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS):
+def report(name, p, y, w):
+    r = p - y
+    return (f"{name} RMSLE {np.sqrt(np.mean(r ** 2)):.4f} "
+            f"(w {np.sqrt(np.average(r ** 2, weights=w)):.4f})")
+
+
+def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=None,
+                type_codes=None):
     g = torch.Generator().manual_seed(SEED)
+    loc_idx = [CAT_COLS.index(c) for c in LOC_COLS_CAT]
     model = PriceMLP(Xn.shape[1], cards)
     model.head.bias.data.fill_(float(np.average(y, weights=w)))
     tr_idx = np.where(~val_mask)[0] if val_mask is not None else np.arange(len(y))
@@ -241,7 +361,7 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS):
     steps = epochs * int(np.ceil(len(tr_idx) / BATCH))
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=LR, total_steps=steps,
                                                 pct_start=0.15)
-    loss_fn = nn.HuberLoss(reduction="none", delta=0.5)
+    loss_fn = nn.HuberLoss(reduction="none", delta=HUBER_DELTA)
     tr_idx_t = torch.from_numpy(tr_idx)
     for ep in range(epochs):
         model.train()
@@ -249,18 +369,34 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS):
         tot = 0.0
         for i in range(0, len(perm), BATCH):
             b = perm[i:i + BATCH]
-            loss = (loss_fn(model(Xn_t[b], Xc_t[b]), y_t[b]) * w_t[b]).sum() / w_t[b].sum()
+            xc = Xc_t[b]
+            if CITY_DROPOUT > 0:
+                drop = torch.rand(len(b), generator=g) < CITY_DROPOUT
+                xc = xc.clone()
+                for j in loc_idx:   # 1 = the "rare / unseen" bucket
+                    xc[:, j] = torch.where(drop & (xc[:, j] > 0), 1, xc[:, j])
+            loss = (loss_fn(model(Xn_t[b], xc), y_t[b]) * w_t[b]).sum() / w_t[b].sum()
             opt.zero_grad()
             loss.backward()
             opt.step()
             sched.step()
             tot += loss.item() * len(b)
         msg = f"epoch {ep + 1:2d}/{epochs}  train huber {tot / len(perm):.4f}"
-        if val_mask is not None:
-            p = predict(model, Xn_t[val_mask], Xc_t[val_mask])
-            r = p - y[val_mask]
-            msg += (f"  val RMSLE {np.sqrt(np.mean(r ** 2)):.4f}"
-                    f"  (city-weighted {np.sqrt(np.average(r ** 2, weights=w[val_mask])):.4f})")
+        if val_mask is not None and (ep % 3 == 2 or ep == epochs - 1):
+            seen = val_mask & ~unseen_mask
+            p = predict(model, Xn_t[seen], Xc_t[seen])
+            msg += "  " + report("seen-city", p, y[seen], w[seen])
+            p2 = predict(model, Xn_t[unseen_mask], Xc_t[unseen_mask])
+            msg += "  " + report("unseen-city", p2, y[unseen_mask], w[unseen_mask])
+            # test has ~24% of rows in unseen cities
+            mix = 0.76 * np.average((p - y[seen]) ** 2, weights=w[seen]) + \
+                0.24 * np.average((p2 - y[unseen_mask]) ** 2, weights=w[unseen_mask])
+            msg += f"  test-like {np.sqrt(mix):.4f}"
+            if ep == epochs - 1 and type_codes is not None:
+                pv = predict(model, Xn_t[val_mask], Xc_t[val_mask])
+                for code in np.unique(type_codes):
+                    m = type_codes[val_mask] == code
+                    msg += f"\n    type {code}: " + report("val", pv[m], y[val_mask][m], w[val_mask][m])
         print(msg, flush=True)
     return model
 
@@ -282,6 +418,7 @@ def main():
                     help="price multiplier from Dec 2024 to the test period")
     ap.add_argument("--validate", action="store_true",
                     help="hold out 10%% of training data and report RMSLE")
+    ap.add_argument("--validate-only", action="store_true")
     ap.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
     args = ap.parse_args()
 
@@ -294,9 +431,33 @@ def main():
     # Predict every test ad as of the last full training month (Dec 2024);
     # the time gap after that is handled by the inflation factor.
     Fe["month"] = np.float32((11 - 8) / 4)
-    Fall = add_fourier(pd.concat([Fr, Fe], ignore_index=True), rng)
+    Fall = pd.concat([Fr, Fe], ignore_index=True)
+    if IMPUTE_LOC:
+        Fall = impute_location(Fall, pd.concat([train["city_slug"], test["city_slug"]]))
+    else:
+        Fall["loc_imputed"] = np.float32(0)
+    Fall = add_fourier(Fall, rng)
     Fr, Fe = Fall.iloc[:len(Fr)], Fall.iloc[len(Fr):]
-    Cr, Ce, cards = encode_categoricals(train, test)
+
+    unseen_mask = None
+    if args.validate:
+        # Hold out whole (non-huge) cities to mimic test cities absent from
+        # training, plus 10% random rows of the remaining cities.
+        vc = train["city_slug"].value_counts()
+        cand = np.array(sorted(vc.index[vc < 3000]))
+        held = set(rng.choice(cand, size=len(cand) // 4, replace=False))
+        unseen_mask = train["city_slug"].isin(held).values
+        val_mask = unseen_mask | (rng.random(len(train)) < 0.10)
+        # the held-out cities must be "unknown" to the encoder as well
+        enc_train = train.copy()
+        enc_train.loc[unseen_mask, list(LOC_COLS_CAT)] = "__held__"
+        Cr, Ce, cards = encode_categoricals(enc_train, test)
+        Cr[unseen_mask & (Cr[:, CAT_COLS.index("city_slug")] > 0),
+           CAT_COLS.index("city_slug")] = 1
+        Cr[unseen_mask & (Cr[:, CAT_COLS.index("neighborhood_slug")] > 0),
+           CAT_COLS.index("neighborhood_slug")] = 1
+    else:
+        Cr, Ce, cards = encode_categoricals(train, test)
 
     size = Fr["log_size"].values
     y = (np.log(train["price_value"].values) - size).astype("float32")   # log ppm
@@ -304,18 +465,49 @@ def main():
     w = (city_n.astype("float64") ** -CITY_WEIGHT_POWER)
     w = (w / w.mean()).astype("float32")
 
-    Xr, Xe = Fr.values.astype("float32"), Fe.values.astype("float32")
+    # inputs for the neighbour-price features (train rows first, then test)
+    n_tr = len(train)
+    cat3_all = pd.concat([train["cat3_slug"], test["cat3_slug"]]).astype(str).values
+    city_all = pd.concat([train["city_slug"], test["city_slug"]]).astype(str).values
+    lat_all = Fall["lat"].values * 3 + 35
+    lon_all = Fall["lon"].values * 4 + 51.5
+    has_loc_all = Fall["loc_missing"].values == 0
+    y_all = np.concatenate([y, np.full(len(test), np.nan, "float32")])
+    # re-posts of the same property (same place, size, type) share a fold, so
+    # a training row cannot "see" a duplicate of itself through its neighbours
+    dup_key = pd.DataFrame({"a": np.round(lat_all[:n_tr], 4), "b": np.round(lon_all[:n_tr], 4),
+                            "c": Fr["log_size"].values.round(3), "d": cat3_all[:n_tr]})
+    fold_tr = (pd.util.hash_pandas_object(dup_key, index=False).values % N_FOLDS).astype(int)
+
+    def make_X(labeled_tr):
+        Xr_, Xe_ = Fr.values.astype("float32"), Fe.values.astype("float32")
+        if not USE_KNN:
+            return Xr_, Xe_
+        labeled = np.concatenate([labeled_tr, np.zeros(len(test), bool)])
+        fold = np.concatenate([np.where(labeled_tr, fold_tr, -1), np.full(len(test), -1)])
+        K = neighbour_price_features(lat_all, lon_all, has_loc_all, cat3_all, city_all,
+                                     y_all, labeled, fold).values
+        return (np.hstack([Xr_, K[:n_tr]]).astype("float32"),
+                np.hstack([Xe_, K[n_tr:]]).astype("float32"))
+
+    if args.validate:
+        Xr, Xe = make_X(~val_mask)
+        print(f"features: {Xr.shape[1]} numeric + {len(cards)} categorical")
+        train_model(Xr, Cr, y, w, cards, val_mask=val_mask, unseen_mask=unseen_mask,
+                    type_codes=train["cat3_slug"].values)
+        if args.validate_only:
+            return
+        set_seed(SEED)
+        Cr, Ce, cards = encode_categoricals(train, test)
+
+    Xr, Xe = make_X(np.ones(n_tr, bool))
     print(f"features: {Xr.shape[1]} numeric + {len(cards)} categorical, "
           f"train rows {len(Xr)}, test rows {len(Xe)}")
 
-    if args.validate:
-        val_mask = rng.random(len(y)) < 0.10
-        train_model(Xr, Cr, y, w, cards, val_mask=val_mask)
-        set_seed(SEED)
-
     model = train_model(Xr, Cr, y, w, cards)
     log_ppm = predict(model, torch.from_numpy(Xe), torch.from_numpy(Ce))
-    price = np.exp(log_ppm + Fe["log_size"].values) * args.inflation
+    type_mult = test["cat3_slug"].map(INFLATION_BY_TYPE).fillna(1.0).values
+    price = np.exp(log_ppm + Fe["log_size"].values) * args.inflation * type_mult
 
     price = np.nan_to_num(price, nan=np.nanmedian(price), posinf=1e13, neginf=1e6)
     price = np.clip(price, 1e6, 1e13).round()
