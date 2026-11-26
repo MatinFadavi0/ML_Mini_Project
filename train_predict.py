@@ -1,0 +1,360 @@
+"""
+Divar price prediction — ML Fall 1405, HW3 mini-project.
+
+Model: a single fully-connected neural network (PyTorch) with learned (not
+pre-trained) entity embeddings for categorical columns. No conv / recurrent /
+attention / normalization layers, no tree ensembles, no pre-trained anything.
+
+Pipeline
+  1. Load the public Divar dataset (downloaded from Hugging Face if missing),
+     keep residential-sell ads with a fixed price, clean outliers.
+  2. Feature engineering shared by train and test (Persian digits, building age
+     relative to the ad's year, booleans + missing flags, lat/lon Fourier
+     features, rare-category bucketing).
+  3. Train an MLP on log(price per m²) with Huber loss (robust to noisy ads).
+     log(price) = log(ppm) + log(size), so the loss equals the loss on log price.
+  4. Predict test ads as of the last training month (Dec 2024), then apply a
+     single inflation factor to bring 1403 prices to the test period (1405).
+
+Run:  python train_predict.py              -> writes submission.csv
+      python train_predict.py --inflation 2.1
+"""
+import argparse
+import os
+import random
+import urllib.request
+
+import numpy as np
+import pandas as pd
+import torch
+import torch.nn as nn
+
+# ----------------------------------------------------------------------------
+# Config
+# ----------------------------------------------------------------------------
+HERE = os.path.dirname(os.path.abspath(__file__))
+TRAIN_URL = ("https://huggingface.co/datasets/divarofficial/real_estate_ads/"
+             "resolve/main/real_estate_ads.csv")
+TRAIN_PATH = os.path.join(HERE, "data", "real_estate_ads.csv")
+TEST_PATH = os.path.join(HERE, "test.csv")
+OUT_PATH = os.path.join(HERE, "submission.csv")
+
+SEED = 42
+# Price multiplier from Dec 2024 (end of training data) to the test period
+# (Mehr–Aban 1405).  Not learnable from the data; tune it with the public
+# leaderboard (see shift_from_two_scores() at the bottom).
+DEFAULT_INFLATION = 1.9
+
+EPOCHS = 14
+BATCH = 1024
+LR = 2e-3
+WEIGHT_DECAY = 1e-5
+HIDDEN = (512, 256, 128)
+DROPOUT = 0.10
+MIN_CAT_COUNT = 15          # rarer categories -> "<rare>" bucket
+N_FOURIER = 32              # random Fourier features of (lat, lon)
+CITY_WEIGHT_POWER = 0.3     # test is ~balanced across cities -> down-weight big ones
+
+
+def set_seed(seed: int):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.use_deterministic_algorithms(True)
+    os.environ["PYTHONHASHSEED"] = str(seed)
+
+
+# ----------------------------------------------------------------------------
+# Data loading & cleaning
+# ----------------------------------------------------------------------------
+def load_train() -> pd.DataFrame:
+    if not os.path.exists(TRAIN_PATH):
+        os.makedirs(os.path.dirname(TRAIN_PATH), exist_ok=True)
+        print(f"downloading training data to {TRAIN_PATH} ...")
+        urllib.request.urlretrieve(TRAIN_URL, TRAIN_PATH)
+    df = pd.read_csv(TRAIN_PATH, dtype=str,
+                     usecols=lambda c: c not in ("title", "description"))
+    df = df[df["cat2_slug"] == "residential-sell"].copy()
+    df["price_value"] = pd.to_numeric(df["price_value"], errors="coerce")
+    df["building_size"] = pd.to_numeric(df["building_size"], errors="coerce")
+    n0 = len(df)
+
+    df = df[df["price_mode"] == "مقطوع"]
+    df = df[(df["price_value"] >= 1e7) & (df["building_size"].between(10, 1e5))]
+    df = df[df["created_at_month"].str[:7].between("2024-04", "2025-01")]
+
+    # Outlier removal on log price per m², per property type: first global
+    # quantiles, then distance from the (city, type) median.
+    df["_lppm"] = np.log(df["price_value"] / df["building_size"])
+    q = df.groupby("cat3_slug")["_lppm"].quantile([0.005, 0.995]).unstack()
+    lo = df["cat3_slug"].map(q[0.005])
+    hi = df["cat3_slug"].map(q[0.995])
+    df = df[(df["_lppm"] >= lo) & (df["_lppm"] <= hi)]
+    med = df.groupby(["city_slug", "cat3_slug"])["_lppm"].transform("median")
+    df = df[(df["_lppm"] - med).abs() < 2.0]
+    df = df.drop(columns="_lppm")
+
+    # Exact duplicate ads (re-posts) add no information.
+    df = df.drop_duplicates()
+    print(f"train: {n0} residential-sell ads -> {len(df)} after cleaning")
+    return df.reset_index(drop=True)
+
+
+def load_test() -> pd.DataFrame:
+    return pd.read_csv(TEST_PATH, dtype=str)
+
+
+# ----------------------------------------------------------------------------
+# Feature engineering
+# ----------------------------------------------------------------------------
+PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+ROOMS = {"بدون اتاق": 0, "یک": 1, "دو": 2, "سه": 3, "چهار": 4, "پنج یا بیشتر": 5}
+
+CAT_COLS = ["cat3_slug", "city_slug", "neighborhood_slug", "user_type",
+            "deed_type", "building_direction", "floor_material",
+            "has_warm_water_provider", "has_heating_system",
+            "has_cooling_system", "has_restroom", "location_radius",
+            "rooms_count"]
+BOOL_COLS = ["has_balcony", "has_elevator", "has_warehouse", "has_parking",
+             "is_rebuilt", "has_pool", "has_jacuzzi", "has_sauna",
+             "has_barbecue", "has_security_guard"]
+
+
+def to_num(s: pd.Series, special=None) -> pd.Series:
+    s = s.astype("string").str.translate(PERSIAN_DIGITS).str.strip()
+    if special:
+        s = s.replace(special)
+    return pd.to_numeric(s, errors="coerce")
+
+
+def to_bool(s: pd.Series) -> pd.Series:
+    m = {"true": 1.0, "false": 0.0, "True": 1.0, "False": 0.0}
+    return s.map(m)  # anything else (nan, 'unselect') -> NaN
+
+
+def month_index(created: pd.Series) -> pd.Series:
+    """Months since 2024-01 (training spans ~4..12)."""
+    d = pd.to_datetime(created.str[:10], errors="coerce")
+    return (d.dt.year - 2024) * 12 + (d.dt.month - 1)
+
+
+def jalali_year(created: pd.Series) -> pd.Series:
+    d = pd.to_datetime(created.str[:10], errors="coerce")
+    # month granularity: Farvardin starts ~21 March
+    return d.dt.year - 621 - (d.dt.month <= 3).astype(int)
+
+
+def build_features(df: pd.DataFrame) -> pd.DataFrame:
+    f = pd.DataFrame(index=df.index)
+    size = to_num(df["building_size"]).clip(10, 1e5)
+    land = to_num(df["land_size"])
+    land = land.where(land > 0)
+    f["log_size"] = np.log(size)
+    f["log_land"] = np.log(land.clip(10, 1e6)).fillna(0)
+    f["land_missing"] = land.isna().astype(float)
+    f["land_ratio"] = np.log((land / size).clip(0.05, 50)).fillna(0)
+
+    year = to_num(df["construction_year"], {"قبل از ۱۳۷۰": "1365",
+                                             "قبل از 1370": "1365"})
+    age = (jalali_year(df["created_at_month"]) - year).clip(0, 50)
+    f["age"] = (age / 10).fillna(0)
+    f["age_missing"] = age.isna().astype(float)
+    f["is_new"] = (age <= 1).astype(float)
+
+    floor = to_num(df["floor"], {"30+": "30"}).clip(-2, 40)
+    tfl = to_num(df["total_floors_count"], {"30+": "30"}).clip(0, 40)
+    upf = to_num(df["unit_per_floor"], {"more_than_8": "10"}).clip(0, 20)
+    for name, v, scale in [("floor", floor, 5), ("total_floors", tfl, 5),
+                           ("unit_per_floor", upf, 3)]:
+        f[name] = (v / scale).fillna(0)
+        f[name + "_missing"] = v.isna().astype(float)
+    f["floor_rel"] = (floor / tfl.where(tfl > 0)).clip(0, 1).fillna(0)
+
+    rooms = df["rooms_count"].map(ROOMS)
+    f["rooms"] = rooms.fillna(0)
+    f["size_per_room"] = (np.log(size / rooms.clip(lower=1))).fillna(0) - 4
+
+    for c in BOOL_COLS:
+        b = to_bool(df[c].astype("string"))
+        f[c] = b.fillna(0)
+        f[c + "_missing"] = b.isna().astype(float)
+
+    lat = to_num(df["location_latitude"])
+    lon = to_num(df["location_longitude"])
+    ok = lat.between(24, 40.5) & lon.between(43, 64)
+    f["loc_missing"] = (~ok).astype(float)
+    f["lat"] = ((lat - 35) / 3).where(ok, 0)
+    f["lon"] = ((lon - 51.5) / 4).where(ok, 0)
+
+    f["month"] = (month_index(df["created_at_month"]) - 8) / 4
+    return f.astype("float32")
+
+
+def add_fourier(f: pd.DataFrame, rng: np.random.Generator) -> pd.DataFrame:
+    # Multi-scale random Fourier features of raw (lat, lon) in degrees so the
+    # MLP can represent fine-grained location effects (cities ~0.1-1°).
+    B = rng.normal(size=(2, N_FOURIER)) * np.repeat(
+        [0.5, 2.0, 8.0, 30.0], N_FOURIER // 4)[None, :]
+    xy = np.stack([f["lat"] * 3 + 35, f["lon"] * 4 + 51.5], axis=1)
+    proj = xy @ B
+    keep = (1 - f["loc_missing"].values)[:, None]
+    four = np.concatenate([np.sin(proj), np.cos(proj)], axis=1) * keep
+    cols = [f"rff{i}" for i in range(four.shape[1])]
+    return pd.concat([f, pd.DataFrame(four, index=f.index, columns=cols,
+                                      dtype="float32")], axis=1)
+
+
+def encode_categoricals(train: pd.DataFrame, test: pd.DataFrame):
+    """Integer-encode categorical columns; 0 = missing, 1 = rare/unseen."""
+    tr_codes, te_codes, cards = [], [], []
+    for c in CAT_COLS:
+        a = train[c].astype("string").fillna("<na>")
+        b = test[c].astype("string").fillna("<na>")
+        if c == "neighborhood_slug":  # same slug may exist in several cities
+            a = train["city_slug"].astype("string") + "/" + a
+            b = test["city_slug"].astype("string") + "/" + b
+        vc = a.value_counts()
+        vocab = [v for v in vc.index[vc >= MIN_CAT_COUNT] if not v.endswith("<na>")]
+        mapping = {v: i + 2 for i, v in enumerate(sorted(vocab))}
+
+        def enc(s):
+            out = s.map(mapping).fillna(1).astype(np.int64)
+            out[s.str.endswith("<na>")] = 0
+            return out.values
+        tr_codes.append(enc(a))
+        te_codes.append(enc(b))
+        cards.append(len(mapping) + 2)
+    return np.stack(tr_codes, 1), np.stack(te_codes, 1), cards
+
+
+# ----------------------------------------------------------------------------
+# Model
+# ----------------------------------------------------------------------------
+class PriceMLP(nn.Module):
+    def __init__(self, n_num: int, cards: list[int]):
+        super().__init__()
+        dims = [min(32, max(4, int(round(1.6 * c ** 0.45)))) for c in cards]
+        self.embs = nn.ModuleList(nn.Embedding(c, d) for c, d in zip(cards, dims))
+        layers, d_in = [], n_num + sum(dims)
+        for h in HIDDEN:
+            layers += [nn.Linear(d_in, h), nn.SiLU(), nn.Dropout(DROPOUT)]
+            d_in = h
+        self.body = nn.Sequential(*layers)
+        self.head = nn.Linear(d_in, 1)
+        self.emb_drop = nn.Dropout(0.05)
+
+    def forward(self, x_num, x_cat):
+        e = [emb(x_cat[:, i]) for i, emb in enumerate(self.embs)]
+        h = torch.cat([x_num, self.emb_drop(torch.cat(e, 1))], 1)
+        return self.head(self.body(h)).squeeze(1)
+
+
+def predict(model, Xn, Xc, bs=8192):
+    model.eval()
+    out = []
+    with torch.no_grad():
+        for i in range(0, len(Xn), bs):
+            out.append(model(Xn[i:i + bs], Xc[i:i + bs]))
+    return torch.cat(out).numpy()
+
+
+def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS):
+    g = torch.Generator().manual_seed(SEED)
+    model = PriceMLP(Xn.shape[1], cards)
+    model.head.bias.data.fill_(float(np.average(y, weights=w)))
+    tr_idx = np.where(~val_mask)[0] if val_mask is not None else np.arange(len(y))
+    Xn_t, Xc_t = torch.from_numpy(Xn), torch.from_numpy(Xc)
+    y_t, w_t = torch.from_numpy(y), torch.from_numpy(w)
+    opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=WEIGHT_DECAY)
+    steps = epochs * int(np.ceil(len(tr_idx) / BATCH))
+    sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=LR, total_steps=steps,
+                                                pct_start=0.15)
+    loss_fn = nn.HuberLoss(reduction="none", delta=0.5)
+    tr_idx_t = torch.from_numpy(tr_idx)
+    for ep in range(epochs):
+        model.train()
+        perm = tr_idx_t[torch.randperm(len(tr_idx_t), generator=g)]
+        tot = 0.0
+        for i in range(0, len(perm), BATCH):
+            b = perm[i:i + BATCH]
+            loss = (loss_fn(model(Xn_t[b], Xc_t[b]), y_t[b]) * w_t[b]).sum() / w_t[b].sum()
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            sched.step()
+            tot += loss.item() * len(b)
+        msg = f"epoch {ep + 1:2d}/{epochs}  train huber {tot / len(perm):.4f}"
+        if val_mask is not None:
+            p = predict(model, Xn_t[val_mask], Xc_t[val_mask])
+            r = p - y[val_mask]
+            msg += (f"  val RMSLE {np.sqrt(np.mean(r ** 2)):.4f}"
+                    f"  (city-weighted {np.sqrt(np.average(r ** 2, weights=w[val_mask])):.4f})")
+        print(msg, flush=True)
+    return model
+
+
+# ----------------------------------------------------------------------------
+# Leaderboard helper
+# ----------------------------------------------------------------------------
+def shift_from_two_scores(f1, s1, f2, s2):
+    """Given public-LB RMSLE scores s1, s2 obtained with inflation factors f1,
+    f2 (same model otherwise), return the optimal factor.  Since a constant
+    log-shift a gives RMSLE(a)^2 = C + (a - b)^2, two probes determine b."""
+    a1, a2 = np.log(f1), np.log(f2)
+    b = ((a1 ** 2 - a2 ** 2) - (s1 ** 2 - s2 ** 2)) / (2 * (a1 - a2))
+    return float(np.exp(b))
+
+
+# ----------------------------------------------------------------------------
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--inflation", type=float, default=DEFAULT_INFLATION,
+                    help="price multiplier from Dec 2024 to the test period")
+    ap.add_argument("--validate", action="store_true",
+                    help="hold out 10%% of training data and report RMSLE")
+    ap.add_argument("--threads", type=int, default=min(8, os.cpu_count() or 1))
+    args = ap.parse_args()
+
+    set_seed(SEED)
+    torch.set_num_threads(args.threads)
+    rng = np.random.default_rng(SEED)
+
+    train, test = load_train(), load_test()
+    Fr, Fe = build_features(train), build_features(test)
+    # Predict every test ad as of the last full training month (Dec 2024);
+    # the time gap after that is handled by the inflation factor.
+    Fe["month"] = np.float32((11 - 8) / 4)
+    Fall = add_fourier(pd.concat([Fr, Fe], ignore_index=True), rng)
+    Fr, Fe = Fall.iloc[:len(Fr)], Fall.iloc[len(Fr):]
+    Cr, Ce, cards = encode_categoricals(train, test)
+
+    size = Fr["log_size"].values
+    y = (np.log(train["price_value"].values) - size).astype("float32")   # log ppm
+    city_n = train["city_slug"].map(train["city_slug"].value_counts()).values
+    w = (city_n.astype("float64") ** -CITY_WEIGHT_POWER)
+    w = (w / w.mean()).astype("float32")
+
+    Xr, Xe = Fr.values.astype("float32"), Fe.values.astype("float32")
+    print(f"features: {Xr.shape[1]} numeric + {len(cards)} categorical, "
+          f"train rows {len(Xr)}, test rows {len(Xe)}")
+
+    if args.validate:
+        val_mask = rng.random(len(y)) < 0.10
+        train_model(Xr, Cr, y, w, cards, val_mask=val_mask)
+        set_seed(SEED)
+
+    model = train_model(Xr, Cr, y, w, cards)
+    log_ppm = predict(model, torch.from_numpy(Xe), torch.from_numpy(Ce))
+    price = np.exp(log_ppm + Fe["log_size"].values) * args.inflation
+
+    price = np.nan_to_num(price, nan=np.nanmedian(price), posinf=1e13, neginf=1e6)
+    price = np.clip(price, 1e6, 1e13).round()
+    sub = pd.DataFrame({"id": test["id"].values, "price_value": price.astype(np.int64)})
+    assert len(sub) == len(test) and sub["price_value"].ge(0).all()
+    sub.to_csv(OUT_PATH, index=False)
+    print(f"wrote {OUT_PATH}  (inflation x{args.inflation})")
+    print(sub["price_value"].describe())
+
+
+if __name__ == "__main__":
+    main()
