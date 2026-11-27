@@ -58,8 +58,8 @@ VAL_HELD_MAX = 3000         # validation holds out cities with fewer ads than th
 # price level of nearby commercial-sell ads.
 QLO = 0.005                 # per-type price/m² quantile cut
 MAX_DEV = 2.0               # max |log(price/m²) - (city, type) median|
-KEEP_ALL = False
-TRAIN_DEV = None
+KEEP_ALL = True
+TRAIN_DEV = 3.0
 EVAL_DEV = None             # set in main when KEEP_ALL (experiments)
 USE_AUX = False             # tried: +0.002 on validation only, so left off
 USE_KNN = True
