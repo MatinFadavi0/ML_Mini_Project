@@ -1,35 +1,6 @@
 """
 Divar price prediction - ML Fall 1405, HW3 mini-project.
 
-Model: one fully-connected neural network (PyTorch MLP) with entity embeddings
-that are learned from scratch.  No convolution / recurrent / attention /
-normalization layers, no pre-trained weights or embeddings, no LLM features,
-no tree ensembles, no AutoML.  Only data: the public Divar dataset on Hugging
-Face (training) and test.csv (features only, never prices).
-
-Pipeline
-  1. Data: residential-sell ads with a fixed price from the Hugging Face
-     dataset (downloaded automatically if missing).  Ads whose price per m² is
-     absurd for their property type are dropped; the network is trained on
-     ads within e^3 of their (city, type) median price per m².
-  2. Features: size, land, age, floor, rooms, amenities (+ missing flags),
-     coordinates (missing ones filled with the city's median coordinates) and
-     random Fourier features of them, learned embeddings for categorical
-     columns, and the mean log price/m² of the nearest training ads (computed
-     out-of-fold, so a training ad never sees its own price).
-  3. Network: MLP 1024-512-256 (SiLU, dropout), target log(price/m²), MSE loss
-     (= the RMSLE objective).  Cities/neighbourhoods are randomly hidden during
-     training so the model also prices ads from towns missing in the data.
-  4. Post-processing: training prices are from 1403, test prices from 1405.
-     The prediction is multiplied by an inflation factor (x2.74) and a small
-     linear correction is added in log space along fixed, interpretable
-     directions (property type, city size, month of the ad, ...).  The factor
-     and the correction coefficients were fitted from public-leaderboard
-     RMSLE scores of trial submissions (see solve_corrections); they are
-     constants here, so this script reproduces the submission exactly.
-
-Run:   python train_predict.py                -> writes submission.csv
-       python train_predict.py --validate     -> also reports a validation RMSLE
 """
 import argparse
 import os
