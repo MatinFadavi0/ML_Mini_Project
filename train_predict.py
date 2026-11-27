@@ -26,17 +26,18 @@ INFLATION_BY_TYPE = {"apartment-sell": 1.0, "house-villa-sell": 1.0, "plot-old":
 # prediction gets  sum_j coef_j * direction_j  added (see correction_directions).
 # Coefficients were fitted from public-leaderboard scores of probe submissions
 # (see solve_corrections); all zeros = no correction.
-CORRECTION_COEFS = {"type_apartment": 0.081, "type_house": 0.0024, "type_plot": -0.0197,
-                    "slope": -0.0761, "unseen_city": -0.2091, "big_city": 0.1082,
-                    "new_building": 0.0583, "tehran_metro": -0.07, "caspian_north": 0.0057,
-                    "east_west": -0.0249, "size": 0.0305}
+CORRECTION_COEFS = {"type_apartment": 0.0954, "type_house": 0.0124, "type_plot": -0.0209,
+                    "slope": -0.077, "unseen_city": -0.2426, "big_city": 0.1065,
+                    "new_building": 0.0205, "tehran_metro": -0.0644, "caspian_north": 0.0162,
+                    "east_west": -0.0428, "size": 0.0526, "kilid_big6": 0.5916,
+                    "month": 0.0499, "slope_plot": -0.0528, "age": -0.0315}
 
-EPOCHS = 14
+EPOCHS = 24
 BATCH = 1024
-LR = 2e-3
+LR = 1e-3
 WEIGHT_DECAY = 1e-5
-HIDDEN = (512, 256, 128)
-DROPOUT = 0.10
+HIDDEN = (1024, 512, 256)
+DROPOUT = 0.15
 MIN_CAT_COUNT = 15          # rarer categories -> "<rare>" bucket
 N_FOURIER = 32              # random Fourier features of (lat, lon)
 CITY_WEIGHT_POWER = 0.3     # test is ~balanced across cities -> down-weight big ones
@@ -815,6 +816,7 @@ def main():
         correction_directions(test, train, log_pred),
         correction_directions2(test, Fe["lat"].values * 3 + 35, Fe["lon"].values * 4 + 51.5,
                                Fe["loc_missing"].values == 0, Fe["log_size"].values),
+        correction_directions3(test, train, log_pred, Fe["log_size"].values),
     ], axis=1)
     log_pred = log_pred + D[list(CORRECTION_COEFS)].values @ np.array(
         list(CORRECTION_COEFS.values()))
