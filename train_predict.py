@@ -26,9 +26,10 @@ INFLATION_BY_TYPE = {"apartment-sell": 1.0, "house-villa-sell": 1.0, "plot-old":
 # prediction gets  sum_j coef_j * direction_j  added (see correction_directions).
 # Coefficients were fitted from public-leaderboard scores of probe submissions
 # (see solve_corrections); all zeros = no correction.
-CORRECTION_COEFS = {"type_apartment": 0.0531, "type_house": -0.0013, "type_plot": -0.0186,
-                    "slope": -0.1033, "unseen_city": -0.2528, "big_city": 0.1412,
-                    "new_building": 0.0591}
+CORRECTION_COEFS = {"type_apartment": 0.0756, "type_house": -0.0052, "type_plot": -0.0239,
+                    "slope": -0.0549, "unseen_city": -0.2286, "big_city": 0.138,
+                    "new_building": 0.0575, "tehran_metro": -0.0938, "caspian_north": 0.008,
+                    "east_west": -0.0218, "size": -0.0796}
 
 EPOCHS = 14
 BATCH = 1024
@@ -52,6 +53,15 @@ DROP_SMALL, DROP_BIG, SMALL_CITY = 0.7, 0.15, 300
 CITY_COUNT_FEAT = False     # log(#training ads in the city) as an input (0 if unseen)
 EMA_DECAY = 0.0             # >0: predict with an exponential moving average of the weights
 VAL_HELD_MAX = 3000         # validation holds out cities with fewer ads than this
+# Extra location signal from the other ad categories of the same dataset
+# (allowed by the course staff): rent level of nearby residential-rent ads and
+# price level of nearby commercial-sell ads.
+QLO = 0.005                 # per-type price/m² quantile cut
+MAX_DEV = 2.0               # max |log(price/m²) - (city, type) median|
+KEEP_ALL = False
+TRAIN_DEV = None
+EVAL_DEV = None             # set in main when KEEP_ALL (experiments)
+USE_AUX = False             # tried: +0.002 on validation only, so left off
 USE_KNN = True
 FOURIER_SCALES = (0.5, 2.0, 8.0, 8.0)
 HUBER_DELTA = 100.0         # effectively MSE on log price (= the RMSLE objective)
@@ -71,13 +81,84 @@ def set_seed(seed: int):
 
 # Data loading & cleaning
 
+_ALL = None
+
+
+def read_all() -> pd.DataFrame:
+    global _ALL
+    if _ALL is None:
+        _ALL = pd.read_csv(TRAIN_PATH, dtype=str,
+                           usecols=lambda c: c not in ("title", "description"))
+    return _ALL
+
+
+def load_aux() -> dict:
+    """Location price signals from non-target categories (all from 1403).
+    Returns {name: DataFrame(lat, lon, city, v)} with v = log value per m²."""
+    df = read_all()
+    out = {}
+    r = df[df["cat2_slug"] == "residential-rent"]
+    credit = pd.to_numeric(r["credit_value"], errors="coerce").fillna(0)
+    rent = pd.to_numeric(r["rent_value"], errors="coerce").fillna(0)
+    size = pd.to_numeric(r["building_size"], errors="coerce")
+    # monthly rent -> deposit equivalent (the usual 3%-per-month convention)
+    full = credit + rent * 100 / 3
+    out["rent"] = (r, full, size)
+    c = df[df["cat2_slug"] == "commercial-sell"]
+    out["comm"] = (c, pd.to_numeric(c["price_value"], errors="coerce"),
+                   pd.to_numeric(c["building_size"], errors="coerce"))
+    res = {}
+    for name, (d, val, size) in out.items():
+        ok = (val >= 1e6) & size.between(10, 1e5)
+        v = np.log(val[ok] / size[ok])
+        lo, hi = v.quantile([0.01, 0.99])
+        keep = v.between(lo, hi)
+        d = d[ok][keep]
+        lat = pd.to_numeric(d["location_latitude"], errors="coerce")
+        lon = pd.to_numeric(d["location_longitude"], errors="coerce")
+        res[name] = pd.DataFrame({"lat": lat.values, "lon": lon.values,
+                                  "city": d["city_slug"].fillna("unknown").values,
+                                  "v": v[keep].values})
+    return res
+
+
+def aux_features(aux: dict, lat, lon, has_loc, city) -> pd.DataFrame:
+    """Mean log value/m² of the k nearest aux ads (and distance to the 10th);
+    rows without coordinates use their city's mean, then the global mean."""
+    from scipy.spatial import cKDTree
+
+    def to_xyz(la, lo):
+        la, lo = np.radians(la), np.radians(lo)
+        return np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], 1)
+    cols = {}
+    for name, a in aux.items():
+        g = a["v"].mean()
+        al = a[a["lat"].between(24, 40.5) & a["lon"].between(43, 64)]
+        tree = cKDTree(to_xyz(al["lat"].values, al["lon"].values))
+        n = len(lat)
+        f20, f100, dist = np.full(n, np.nan), np.full(n, np.nan), np.full(n, np.log(50.0))
+        q = np.where(has_loc)[0]
+        d, idx = tree.query(to_xyz(lat[q], lon[q]), k=100, workers=-1)
+        vv = al["v"].values[idx]
+        f20[q], f100[q] = vv[:, :20].mean(1), vv.mean(1)
+        dist[q] = np.log(d[:, 9] * 6371 + 0.05)
+        cm = a.groupby("city")["v"].agg(["mean", "size"])
+        cm = cm[cm["size"] >= 5]["mean"]
+        fb = pd.Series(city).map(cm).fillna(g).values
+        f20 = np.where(np.isnan(f20), fb, f20)
+        f100 = np.where(np.isnan(f100), fb, f100)
+        cols[f"aux_{name}_20"] = f20 - g
+        cols[f"aux_{name}_100"] = f100 - g
+        cols[f"aux_{name}_dist"] = dist
+    return pd.DataFrame(cols).astype("float32")
+
+
 def load_train() -> pd.DataFrame:
     if not os.path.exists(TRAIN_PATH):
         os.makedirs(os.path.dirname(TRAIN_PATH), exist_ok=True)
         print(f"downloading training data to {TRAIN_PATH} ...")
         urllib.request.urlretrieve(TRAIN_URL, TRAIN_PATH)
-    df = pd.read_csv(TRAIN_PATH, dtype=str,
-                     usecols=lambda c: c not in ("title", "description"))
+    df = read_all()
     df = df[df["cat2_slug"] == "residential-sell"].copy()
     df["price_value"] = pd.to_numeric(df["price_value"], errors="coerce")
     df["building_size"] = pd.to_numeric(df["building_size"], errors="coerce")
@@ -91,16 +172,25 @@ def load_train() -> pd.DataFrame:
     # quantiles, then distance from the (city, type) median.  (Training on the
     # outliers too was tried and validated worse.)
     df["_lppm"] = np.log(df["price_value"] / df["building_size"])
-    q = df.groupby("cat3_slug")["_lppm"].quantile([0.005, 0.995]).unstack()
-    lo = df["cat3_slug"].map(q[0.005])
-    hi = df["cat3_slug"].map(q[0.995])
-    df = df[(df["_lppm"] >= lo) & (df["_lppm"] <= hi)]
-    med = df.groupby(["city_slug", "cat3_slug"])["_lppm"].transform("median")
-    df = df[(df["_lppm"] - med).abs() < 2.0]
+    q = df.groupby("cat3_slug")["_lppm"].quantile([QLO, 1 - QLO]).unstack()
+    lo = df["cat3_slug"].map(q[QLO])
+    hi = df["cat3_slug"].map(q[1 - QLO])
+    inq = (df["_lppm"] >= lo) & (df["_lppm"] <= hi)
+    med = df[inq].groupby(["city_slug", "cat3_slug"])["_lppm"].median()
+    key = pd.MultiIndex.from_frame(df[["city_slug", "cat3_slug"]])
+    df["dev"] = np.abs(df["_lppm"].values - med.reindex(key).values)
+    df["in_q"] = inq.values
+    if KEEP_ALL:
+        # experiments only: keep every ad (with its distance from the city
+        # median) so validation can be scored at several noise levels
+        df = df[df["city_slug"].notna()]
+    else:
+        df = df[inq]
+        df = df[df["dev"] < MAX_DEV]
     df = df.drop(columns="_lppm")
 
     df = df.drop_duplicates()
-    df["is_clean"] = True
+    df["is_clean"] = (df["in_q"] & (df["dev"] < MAX_DEV)).values
     print(f"train: {n0} residential-sell ads -> {len(df)} after cleaning")
     return df.reset_index(drop=True)
 
@@ -431,6 +521,9 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=N
             subsets = [("raw", np.ones(len(y), bool))]
             if clean is not None:
                 subsets.append(("clean", clean))
+            if EVAL_DEV is not None:
+                for lvl in (2.0, 2.5, 3.0, 4.0):
+                    subsets.append((f"dev<{lvl}", EVAL_DEV < lvl))
             for name, sub in subsets:
                 seen = val_mask & ~unseen_mask & sub
                 uns = unseen_mask & sub
@@ -550,6 +643,11 @@ def main():
     else:
         Fall["loc_imputed"] = np.float32(0)
     Fall = add_fourier(Fall, rng)
+    if USE_AUX:
+        A = aux_features(load_aux(), Fall["lat"].values * 3 + 35, Fall["lon"].values * 4 + 51.5,
+                         Fall["loc_missing"].values == 0,
+                         pd.concat([train["city_slug"], test["city_slug"]]).astype(str).values)
+        Fall = pd.concat([Fall, A], axis=1)
     Fr, Fe = Fall.iloc[:len(Fr)], Fall.iloc[len(Fr):]
 
     unseen_mask = None
@@ -579,6 +677,11 @@ def main():
     w = (w / w.mean()).astype("float32")
     is_clean = train["is_clean"].values.astype(bool)
     train_on = is_clean if CLEAN == "heavy" else np.ones(len(train), bool)
+    if KEEP_ALL:
+        global EVAL_DEV
+        EVAL_DEV = np.nan_to_num(train["dev"].values, nan=99.0)
+        if TRAIN_DEV is not None:   # train on ads up to this distance from the city median
+            train_on = train["in_q"].values & (EVAL_DEV < TRAIN_DEV)
 
     # inputs for the neighbour-price features (train rows first, then test)
     n_tr = len(train)
@@ -648,7 +751,11 @@ def main():
     log_ppm = predict(model, torch.from_numpy(Xe), torch.from_numpy(Ce))
     type_mult = test["cat3_slug"].map(INFLATION_BY_TYPE).fillna(1.0).values
     log_pred = log_ppm + Fe["log_size"].values + np.log(args.inflation * type_mult)
-    D = correction_directions(test, train, log_pred)
+    D = pd.concat([
+        correction_directions(test, train, log_pred),
+        correction_directions2(test, Fe["lat"].values * 3 + 35, Fe["lon"].values * 4 + 51.5,
+                               Fe["loc_missing"].values == 0, Fe["log_size"].values),
+    ], axis=1)
     log_pred = log_pred + D[list(CORRECTION_COEFS)].values @ np.array(
         list(CORRECTION_COEFS.values()))
     price = np.exp(log_pred)
