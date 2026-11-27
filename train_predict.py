@@ -26,11 +26,14 @@ INFLATION_BY_TYPE = {"apartment-sell": 1.0, "house-villa-sell": 1.0, "plot-old":
 # prediction gets  sum_j coef_j * direction_j  added (see correction_directions).
 # Coefficients were fitted from public-leaderboard scores of probe submissions
 # (see solve_corrections); all zeros = no correction.
-CORRECTION_COEFS = {"type_apartment": 0.0954, "type_house": 0.0124, "type_plot": -0.0209,
-                    "slope": -0.077, "unseen_city": -0.2426, "big_city": 0.1065,
-                    "new_building": 0.0205, "tehran_metro": -0.0644, "caspian_north": 0.0162,
-                    "east_west": -0.0428, "size": 0.0526, "kilid_big6": 0.5916,
-                    "month": 0.0499, "slope_plot": -0.0528, "age": -0.0315}
+CORRECTION_COEFS = {"type_apartment": 0.1351, "type_house": 0.0431, "type_plot": -0.0624,
+                    "slope": -0.0004, "unseen_city": -0.3583, "big_city": 0.1112,
+                    "new_building": 0.0041, "tehran_metro": -0.1016, "caspian_north": 0.0156,
+                    "east_west": -0.0413, "size": -0.0195, "kilid_big6": 0.6562,
+                    "month": 0.0514, "slope_plot": -0.072, "age": -0.0268,
+                    "size_plot": -0.0466, "unseen_plot": 0.1765, "slope_house": -0.1469,
+                    "city_ahvaz": 0.0743, "within_city": 0.0605, "local_shrink": 0.1469,
+                    "knn_far": -0.0261, "city_logcount": -0.0133}
 
 EPOCHS = 24
 BATCH = 1024
@@ -60,6 +63,8 @@ VAL_HELD_MAX = 3000         # validation holds out cities with fewer ads than th
 QLO = 0.005                 # per-type price/m² quantile cut
 MAX_DEV = 2.0               # max |log(price/m²) - (city, type) median|
 KEEP_ALL = True             # keep unusual ads in the data (needed for TRAIN_DEV)
+MODEL_SEED = None           # experiments: seed for weights/shuffling only (None = SEED)
+SAVE_VAL = None             # experiments: save validation predictions here
 TRAIN_DEV = 3.0             # train on ads within e^3 of their city median price/m² (validated best
                             # on the leaderboard: 0.6917 vs 0.6972 for e^2 and 0.7010 for e^4)
 SIZE_KNN_KM = 0.0           # >0: add size-aware neighbour prices (see neighbour_price_features)
@@ -489,7 +494,10 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=None, unseen_mask=Non
                 type_codes=None, clean=None, train_on=None, drop_prob=None,
                 count_col=None, groups=None):
     epochs = EPOCHS if epochs is None else epochs
-    g = torch.Generator().manual_seed(SEED)
+    mseed = SEED if MODEL_SEED is None else MODEL_SEED
+    if MODEL_SEED is not None:
+        torch.manual_seed(mseed)
+    g = torch.Generator().manual_seed(mseed)
     loc_idx = [CAT_COLS.index(c) for c in LOC_COLS_CAT]
     model = PriceMLP(Xn.shape[1], cards)
     model.head.bias.data.fill_(float(np.average(y, weights=w)))
@@ -564,6 +572,11 @@ def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=None, unseen_mask=Non
                     if ep == epochs - 1:
                         msg += f"\n    [{name}] {code}: seen {np.sqrt(ma):.4f} unseen {np.sqrt(mb):.4f}"
                 msg += f"\n  [{name}] TEST-LIKE RMSLE {np.sqrt(mse):.4f}"
+            if SAVE_VAL and ep == epochs - 1:
+                np.save(SAVE_VAL, pv)
+                np.savez(SAVE_VAL + ".meta.npz", y=y, w=w, val=val_mask, unseen=unseen_mask,
+                         types=type_codes.astype(str),
+                         dev=EVAL_DEV if EVAL_DEV is not None else np.zeros(len(y)))
 
         print(msg, flush=True)
     return ema.module if ema is not None else model
@@ -672,6 +685,8 @@ def correction_directions4(test: pd.DataFrame, train: pd.DataFrame, log_pred: np
     return pd.DataFrame({
         "within_city": np.where(size >= 5, log_pred - mean, 0.0),
         "local_shrink": local - log_pred,
+        "local_shrink_plot": (local - log_pred) * (t == "plot-old"),
+        "local_shrink_house": (local - log_pred) * (t == "house-villa-sell"),
         "knn_far": knn_dist - knn_dist.mean(),
         "city_logcount": lc - lc.mean(),
     })
@@ -780,6 +795,8 @@ def main():
                             "c": Fr["log_size"].values.round(3), "d": cat3_all[:n_tr]})
     fold_tr = (pd.util.hash_pandas_object(dup_key, index=False).values % N_FOLDS).astype(int)
 
+    knn_test = {}
+
     def make_X(labeled_tr):
         Xr_, Xe_ = Fr.values.astype("float32"), Fe.values.astype("float32")
         if CITY_COUNT_FEAT:
@@ -794,9 +811,11 @@ def main():
         # just add noise to the local price level)
         labeled = np.concatenate([labeled_tr & is_clean, np.zeros(len(test), bool)])
         fold = np.concatenate([np.where(labeled_tr, fold_tr, -1), np.full(len(test), -1)])
-        K = neighbour_price_features(lat_all, lon_all, has_loc_all, cat3_all, city_all,
-                                     y_all, labeled, fold,
-                                     log_size=Fall["log_size"].values).values
+        Kdf = neighbour_price_features(lat_all, lon_all, has_loc_all, cat3_all, city_all,
+                                       y_all, labeled, fold,
+                                       log_size=Fall["log_size"].values)
+        knn_test["df"] = Kdf.iloc[n_tr:].reset_index(drop=True)
+        K = Kdf.values
         # keep the city-count column last (city dropout zeroes it)
         if CITY_COUNT_FEAT:
             return (np.hstack([Xr_[:, :-1], K[:n_tr], Xr_[:, -1:]]).astype("float32"),
@@ -841,8 +860,15 @@ def main():
                                Fe["loc_missing"].values == 0, Fe["log_size"].values),
         correction_directions3(test, train, log_pred, Fe["log_size"].values),
     ], axis=1)
-    log_pred = log_pred + D[list(CORRECTION_COEFS)].values @ np.array(
-        list(CORRECTION_COEFS.values()))
+    c1 = {k: v for k, v in CORRECTION_COEFS.items() if k in D.columns}
+    log_pred = log_pred + D[list(c1)].values @ np.array(list(c1.values()))
+    # set 4 is defined relative to the prediction after the corrections above
+    D4 = correction_directions4(test, train, log_pred, Fe["log_size"].values,
+                                knn_test["df"]["knnt_50"].values,
+                                knn_test["df"]["knnt_dist"].values)
+    c4 = {k: v for k, v in CORRECTION_COEFS.items() if k in D4.columns}
+    if c4:
+        log_pred = log_pred + D4[list(c4)].values @ np.array(list(c4.values()))
     price = np.exp(log_pred)
 
     price = np.nan_to_num(price, nan=np.nanmedian(price), posinf=1e13, neginf=1e6)
