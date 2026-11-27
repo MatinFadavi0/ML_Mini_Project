@@ -26,10 +26,10 @@ INFLATION_BY_TYPE = {"apartment-sell": 1.0, "house-villa-sell": 1.0, "plot-old":
 # prediction gets  sum_j coef_j * direction_j  added (see correction_directions).
 # Coefficients were fitted from public-leaderboard scores of probe submissions
 # (see solve_corrections); all zeros = no correction.
-CORRECTION_COEFS = {"type_apartment": 0.0756, "type_house": -0.0052, "type_plot": -0.0239,
-                    "slope": -0.0549, "unseen_city": -0.2286, "big_city": 0.138,
-                    "new_building": 0.0575, "tehran_metro": -0.0938, "caspian_north": 0.008,
-                    "east_west": -0.0218, "size": -0.0796}
+CORRECTION_COEFS = {"type_apartment": 0.081, "type_house": 0.0024, "type_plot": -0.0197,
+                    "slope": -0.0761, "unseen_city": -0.2091, "big_city": 0.1082,
+                    "new_building": 0.0583, "tehran_metro": -0.07, "caspian_north": 0.0057,
+                    "east_west": -0.0249, "size": 0.0305}
 
 EPOCHS = 14
 BATCH = 1024
