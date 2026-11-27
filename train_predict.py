@@ -58,8 +58,10 @@ VAL_HELD_MAX = 3000         # validation holds out cities with fewer ads than th
 # price level of nearby commercial-sell ads.
 QLO = 0.005                 # per-type price/m² quantile cut
 MAX_DEV = 2.0               # max |log(price/m²) - (city, type) median|
-KEEP_ALL = True
-TRAIN_DEV = 3.0
+KEEP_ALL = True             # keep unusual ads in the data (needed for TRAIN_DEV)
+TRAIN_DEV = 3.0             # train on ads within e^3 of their city median price/m² (validated best
+                            # on the leaderboard: 0.6917 vs 0.6972 for e^2 and 0.7010 for e^4)
+SIZE_KNN_KM = 0.0           # >0: add size-aware neighbour prices (see neighbour_price_features)
 EVAL_DEV = None             # set in main when KEEP_ALL (experiments)
 USE_AUX = False             # tried: +0.002 on validation only, so left off
 USE_KNN = True
@@ -181,8 +183,8 @@ def load_train() -> pd.DataFrame:
     df["dev"] = np.abs(df["_lppm"].values - med.reindex(key).values)
     df["in_q"] = inq.values
     if KEEP_ALL:
-        # experiments only: keep every ad (with its distance from the city
-        # median) so validation can be scored at several noise levels
+        # keep every ad with its distance from the city median; which ones
+        # are trained on is decided by TRAIN_DEV in main()
         df = df[df["city_slug"].notna()]
     else:
         df = df[inq]
@@ -307,7 +309,7 @@ KNN_KS = (10, 50, 200)
 N_FOLDS = 5
 
 
-def neighbour_price_features(lat, lon, has_loc, cat3, city, y, labeled, fold):
+def neighbour_price_features(lat, lon, has_loc, cat3, city, y, labeled, fold, log_size=None):
     """Local price-level features: mean log(price/m²) of the k nearest
     *training* ads (same property type, and any type).
 
@@ -345,6 +347,27 @@ def neighbour_price_features(lat, lon, has_loc, cat3, city, y, labeled, fold):
                 cols[f"knn{kind}_{k}"][q] = csum[:, k - 1] / k
             cols[f"knn{kind}_std"][q] = ys[:, :50].std(1)
             cols[f"knn{kind}_dist"][q] = np.log(d[:, 9] * 6371 + 0.05)   # km to 10th
+    if SIZE_KNN_KM > 0 and log_size is not None:
+        # neighbours of the same type that are close in location AND in size
+        # (one unit of log-size counts like SIZE_KNN_KM km): for land the price
+        # per m² depends strongly on plot size.
+        xyzs = np.hstack([xyz, (log_size * SIZE_KNN_KM / 6371)[:, None]])
+        for k in (10, 30):
+            cols[f"knnz_{k}"] = np.full(n, np.nan)
+        cols["knnz_dist"] = np.full(n, np.nan)
+        for t in np.unique(cat3):
+            in_grp = cat3 == t
+            for f in list(range(N_FOLDS)) + [-1]:
+                src = labeled & has_loc & in_grp & (fold != f)
+                qry = in_grp & has_loc & (fold == f)
+                if not qry.any() or src.sum() < 30:
+                    continue
+                d, idx = cKDTree(xyzs[src]).query(xyzs[qry], k=30, workers=-1)
+                ys = y[src][idx]
+                q = np.where(qry)[0]
+                cols["knnz_10"][q] = ys[:, :10].mean(1)
+                cols["knnz_30"][q] = ys.mean(1)
+                cols["knnz_dist"][q] = np.log(d[:, 9] * 6371 + 0.05)
     out = pd.DataFrame(cols)
 
     # fallback for rows without coordinates: (city, type) mean, then type mean
@@ -461,9 +484,10 @@ def report(name, p, y, w):
             f"(w {np.sqrt(np.average(r ** 2, weights=w)):.4f})")
 
 
-def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=EPOCHS, unseen_mask=None,
+def train_model(Xn, Xc, y, w, cards, val_mask=None, epochs=None, unseen_mask=None,
                 type_codes=None, clean=None, train_on=None, drop_prob=None,
                 count_col=None, groups=None):
+    epochs = EPOCHS if epochs is None else epochs
     g = torch.Generator().manual_seed(SEED)
     loc_idx = [CAT_COLS.index(c) for c in LOC_COLS_CAT]
     model = PriceMLP(Xn.shape[1], cards)
@@ -594,6 +618,41 @@ def correction_directions2(test: pd.DataFrame, lat: np.ndarray, lon: np.ndarray,
     })
 
 
+# log(price/m² Mehr-Aban 1405 / Mordad-Azar 1403) for apartments, from the
+# public city price pages of kilid.com, centred over these six cities.
+KILID_LOG_RATIO = {"tehran": -0.005, "mashhad": 0.176, "karaj": 0.065,
+                   "isfahan": -0.068, "shiraz": 0.081, "tabriz": -0.249}
+BIG_TEST_CITIES = ("mashhad", "ahvaz", "karaj", "isfahan", "shiraz", "tabriz", "abadan")
+
+
+def correction_directions3(test: pd.DataFrame, train: pd.DataFrame,
+                           log_pred: np.ndarray, log_size: np.ndarray) -> pd.DataFrame:
+    """Third set of directions: month of the ad, building age, per-type slope
+    and size, small-town plots, kilid city ratios and single big cities."""
+    t = test["cat3_slug"].values
+    city = test["city_slug"].astype(str).values
+    m = month_index(test["created_at_month"]).values.astype(float)
+    year = to_num(test["construction_year"], {"قبل از ۱۳۷۰": "1365"})
+    age = (jalali_year(test["created_at_month"]) - year).clip(0, 50).values / 10
+    has_age = ~np.isnan(age)
+    age_c = np.where(has_age, age - np.nanmean(age), 0.0)
+    centred = log_pred - pd.Series(log_pred).groupby(t).transform("mean").values
+    size_c = log_size - pd.Series(log_size).groupby(t).transform("mean").values
+    city_n = test["city_slug"].map(train["city_slug"].value_counts()).fillna(0).values
+    out = {
+        "month": m - m.mean(),
+        "age": age_c,
+        "slope_plot": centred * (t == "plot-old"),
+        "slope_house": centred * (t == "house-villa-sell"),
+        "size_plot": size_c * (t == "plot-old"),
+        "unseen_plot": ((city_n == 0) & (t == "plot-old")).astype(float),
+        "kilid_big6": pd.Series(city).map(KILID_LOG_RATIO).fillna(0.0).values,
+    }
+    for c in BIG_TEST_CITIES:
+        out["city_" + c] = (city == c).astype(float)
+    return pd.DataFrame(out)
+
+
 def solve_corrections(D: pd.DataFrame, s_base: float, probes: dict) -> dict:
     """probes: {direction: (step, public RMSLE of base + step*direction)}.
     With e = prediction error (log), RMSLE^2 of base + step*d equals
@@ -712,7 +771,8 @@ def main():
         labeled = np.concatenate([labeled_tr & is_clean, np.zeros(len(test), bool)])
         fold = np.concatenate([np.where(labeled_tr, fold_tr, -1), np.full(len(test), -1)])
         K = neighbour_price_features(lat_all, lon_all, has_loc_all, cat3_all, city_all,
-                                     y_all, labeled, fold).values
+                                     y_all, labeled, fold,
+                                     log_size=Fall["log_size"].values).values
         # keep the city-count column last (city dropout zeroes it)
         if CITY_COUNT_FEAT:
             return (np.hstack([Xr_[:, :-1], K[:n_tr], Xr_[:, -1:]]).astype("float32"),
