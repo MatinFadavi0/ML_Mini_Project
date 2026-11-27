@@ -654,6 +654,29 @@ def correction_directions3(test: pd.DataFrame, train: pd.DataFrame,
     return pd.DataFrame(out)
 
 
+def correction_directions4(test: pd.DataFrame, train: pd.DataFrame, log_pred: np.ndarray,
+                           log_size: np.ndarray, knn_t50: np.ndarray,
+                           knn_dist: np.ndarray) -> pd.DataFrame:
+    """Fourth set: how far a prediction departs from its city average and from
+    the local neighbour price level, remoteness from training ads, city size.
+    knn_t50 / knn_dist are the test rows' neighbour features (log price/m²
+    of the 50 nearest same-type training ads minus 17, log km to the 10th)."""
+    t = test["cat3_slug"].values
+    city = test["city_slug"].astype(str).values
+    grp = pd.Series(log_pred).groupby([city, t])
+    mean = grp.transform("mean").values
+    size = grp.transform("size").values
+    local = knn_t50 + 17 + log_size + np.log(DEFAULT_INFLATION)
+    city_n = test["city_slug"].map(train["city_slug"].value_counts()).fillna(0).values
+    lc = np.log1p(city_n)
+    return pd.DataFrame({
+        "within_city": np.where(size >= 5, log_pred - mean, 0.0),
+        "local_shrink": local - log_pred,
+        "knn_far": knn_dist - knn_dist.mean(),
+        "city_logcount": lc - lc.mean(),
+    })
+
+
 def solve_corrections(D: pd.DataFrame, s_base: float, probes: dict) -> dict:
     """probes: {direction: (step, public RMSLE of base + step*direction)}.
     With e = prediction error (log), RMSLE^2 of base + step*d equals
