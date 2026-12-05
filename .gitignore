@@ -1,8 +1,9 @@
-# training data (745 MB) - downloaded by train_predict.py
-data/
-# local environment and caches
+# training data (745 MB) - downloaded automatically by train_predict.py
+data/real_estate_ads.csv
+# course material
+*.pdf
+# local environment, caches, old trial submissions
 .venv/
 __pycache__/
-# old trial submissions and upload archives
 archive/
 *.zip

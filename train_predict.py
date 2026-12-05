@@ -16,7 +16,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TRAIN_URL = ("https://huggingface.co/datasets/divarofficial/real_estate_ads/"
              "resolve/main/real_estate_ads.csv")
 TRAIN_PATH = os.path.join(HERE, "data", "real_estate_ads.csv")
-TEST_PATH = os.path.join(HERE, "test.csv")
+TEST_PATH = os.path.join(HERE, "data", "test.csv")
 OUT_PATH = os.path.join(HERE, "submission.csv")
 
 SEED = 42

@@ -1,34 +1,28 @@
-# پیشگوی قیمت دیوار — تمرین سوم (عملی)
+# Divar Price Prediction
 
-## اجرا
-```bash
-pip install -r requirements.txt        # Python 3.12
-python train_predict.py                # ← submission.csv
-```
-- داده‌ی آموزش (`real_estate_ads.csv` از دیتاست Hugging Face `divarofficial/real_estate_ads`) اگر در `data/` نباشد خودکار دانلود می‌شود.
-- `test.csv` باید کنار اسکریپت باشد.
-- seedها ثابت‌اند و فایل ارسالی با ۹ thread (پیش‌فرض) ساخته شده است. اجرا روی CPU حدود ۱۰ دقیقه طول می‌کشد.
-- `python train_predict.py --validate` خطای اعتبارسنجی را گزارش می‌کند و فایل ارسالی نمی‌سازد.
+Predicting asking prices of Iranian residential listings on [Divar](https://divar.ir) (apartments, houses/villas, plots) with a single neural network. Course project for Machine Learning, Fall 1405, Sharif University of Technology.
 
-## مدل
-- **شبکه:** یک شبکه‌ی عصبی تمام‌متصل (MLP 1024-512-256، SiLU، Dropout) با embedding برای ستون‌های دسته‌ای. embeddingها از صفر آموزش داده می‌شوند.
-- **آنچه استفاده نشده:** لایه‌ی کانولوشنی، بازگشتی، attention یا نرمال‌سازی؛ مدل یا embedding ازپیش‌آموزش‌دیده؛ ensemble درخت؛ AutoML.
-- **هدف و تابع هزینه:** هدف `log(قیمت/متر)` و تابع هزینه MSE است، که همان کمینه کردن RMSLE است.
+**Result:** public-leaderboard RMSLE **0.686** (score 81/100).
 
-## ویژگی‌ها
-- متراژ، زمین، سن بنا، طبقه، اتاق، امکانات (همراه با پرچم مقدار گمشده).
-- مختصات. برای آگهی‌های بی‌مختصات، میانه‌ی مختصات هم‌شهری‌ها جایگزین می‌شود.
-- ویژگی‌های Fourier از مختصات.
-- میانگین قیمت هر متر نزدیک‌ترین آگهی‌های آموزشی. به‌صورت out-of-fold محاسبه می‌شود، پس قیمت خود آگهی در ویژگی‌اش نمی‌آید.
+## The problem
 
-## داده
-- فقط دیتاست Hugging Face (آگهی‌های `residential-sell`).
-- از `test.csv` فقط ویژگی‌ها استفاده شده است.
-- هیچ داده‌ی خارجی‌ای به کار نرفته است.
+- **Train:** ~500k sale listings from 1403 (2024), from the public [`divarofficial/real_estate_ads`](https://huggingface.co/datasets/divarofficial/real_estate_ads) dataset.
+- **Test:** 20,000 new listings from 1405 (2026), without prices.
+- **Metric:** RMSLE.
+- **Rules:** a neural network or a single decision tree only. No ensembles, normalization layers, attention or pre-trained models.
 
-## پس‌پردازش (۱۴۰۳ ← ۱۴۰۵)
-پیش‌بینی در ضریب تورم ×2.74 ضرب می‌شود. بعد یک اصلاح خطی کوچک در فضای لگاریتمی اضافه می‌شود:
-- جهت‌ها ثابت و تفسیرپذیرند: نوع ملک، اندازه‌ی شهر، ماه آگهی، سن بنا، و ... (تابع `correction_directions`).
-- ضرایب از مقایسه‌ی RMSLE عمومی چند ارسال آزمایشی به دست آمده‌اند. روش در تابع `solve_corrections` آمده است.
-- این روش با دستیار آموزشی هماهنگ شده است.
-- همه‌ی ضرایب ثابت و داخل کد نوشته شده‌اند، پس اسکریپت همین `submission.csv` را دوباره می‌سازد.
+Two years of high inflation separate train and test, and a quarter of the test listings are in towns that never appear in the training data.
+
+## Approach
+
+1. **Data:** fixed-price residential-sale listings. Listings whose price per m² is implausible for their city are dropped.
+2. **Features:**
+   - size, land, building age, floor, rooms and amenities, with missing-value flags
+   - coordinates (filled from the city's median when missing) plus random Fourier features of them
+   - learned embeddings for city, neighbourhood and other categorical columns
+   - the mean price per m² of the nearest training listings, computed out-of-fold so a listing never sees its own price
+3. **Model:** an MLP (1024-512-256, SiLU, dropout) trained with MSE on `log(price / m²)`, which optimizes RMSLE directly. City and neighbourhood are randomly hidden during training so the network also learns to price towns it hasn't seen.
+4. **1403 → 1405 adjustment:**
+   - predictions are scaled by an inflation factor (×2.74)
+   - a small linear correction is added in log space along fixed directions (property type, city size, listing month, ...)
+   - the factor and coefficients were estimated from leaderboard scores of trial submissions (`solve_corrections`)
